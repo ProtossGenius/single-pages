@@ -276,6 +276,9 @@ var UiVideo = (function () {
     }
 
     function describeSourceMode(sourceMode) {
+        if (typeof describeMediaSourceMode === "function") {
+            return describeMediaSourceMode(sourceMode);
+        }
         if (sourceMode === "screen") {
             return "屏幕共享";
         }

@@ -35,6 +35,9 @@ function ensureLocalPersistentId(appState) {
 }
 
 function createPersistentId() {
+    if (typeof createRandomId === "function") {
+        return createRandomId("p", 12);
+    }
     if (window.crypto && typeof window.crypto.getRandomValues === "function") {
         const bytes = new Uint8Array(12);
         window.crypto.getRandomValues(bytes);
@@ -476,10 +479,13 @@ function loadPersistedChatState(appState) {
             for (let i = 0; i < ids.length; i += 1) {
                 const id = ids[i];
                 const item = parsed.conversations[id];
+                const peerId = item && item.peerId ? String(item.peerId).trim() : "";
+                const lastPeerId = item && item.lastPeerId ? String(item.lastPeerId).trim() : peerId;
                 nextConversations[id] = {
                     id,
                     peerName: item && item.peerName ? String(item.peerName) : "",
-                    peerId: item && item.peerId ? String(item.peerId).trim() : "",
+                    peerId,
+                    lastPeerId,
                     unreadCount: Math.max(0, Number((item && item.unreadCount) || 0)),
                     messages: sanitizeMessages(item && item.messages)
                 };
@@ -495,6 +501,7 @@ function loadPersistedChatState(appState) {
                 id: legacyConversationId,
                 peerName: parsed.peerName ? String(parsed.peerName) : "",
                 peerId: "",
+                lastPeerId: "",
                 unreadCount: Math.max(0, Number(parsed.unreadCount || 0)),
                 messages: sanitizeMessages(parsed.messages)
             };
@@ -527,6 +534,7 @@ function persistChatState(appState) {
             serializedConversations[id] = {
                 peerName: conversation.peerName || "",
                 peerId: conversation.peerId || "",
+                lastPeerId: conversation.lastPeerId || conversation.peerId || "",
                 unreadCount: Math.max(0, Number(conversation.unreadCount || 0)),
                 messages: sanitizeForStorage(conversation.messages)
             };
@@ -567,16 +575,114 @@ function ensureConversation(appState, conversationId) {
     if (!id) {
         return null;
     }
+    if (!appState.conversations || typeof appState.conversations !== "object") {
+        appState.conversations = {};
+    }
     if (!appState.conversations[id]) {
         appState.conversations[id] = {
             id,
             peerName: "",
             peerId: "",
+            lastPeerId: "",
             unreadCount: 0,
             messages: []
         };
     }
     return appState.conversations[id];
+}
+
+function findConversationIdByPeerId(appState, peerId) {
+    const normalizedPeerId = String(peerId || "").trim();
+    if (!normalizedPeerId || !appState || !appState.conversations) {
+        return "";
+    }
+    const ids = Object.keys(appState.conversations);
+    let fallbackMatch = "";
+    for (let i = 0; i < ids.length; i += 1) {
+        const id = ids[i];
+        const conv = appState.conversations[id];
+        if (!conv) {
+            continue;
+        }
+        const convPeerId = conv.peerId ? String(conv.peerId).trim() : "";
+        const convLastPeerId = conv.lastPeerId ? String(conv.lastPeerId).trim() : "";
+        if (convPeerId === normalizedPeerId) {
+            if (id.startsWith("pid:")) {
+                return id;
+            }
+            if (!fallbackMatch) {
+                fallbackMatch = id;
+            }
+        } else if (!fallbackMatch && convLastPeerId === normalizedPeerId) {
+            fallbackMatch = id;
+        }
+    }
+    if (fallbackMatch) {
+        return fallbackMatch;
+    }
+    const tempId = `peer:${normalizedPeerId}`;
+    return appState.conversations[tempId] ? tempId : "";
+}
+
+function syncActiveConversationView(appState, conversationId) {
+    const id = String(conversationId || "").trim();
+    if (!id || !appState.conversations || !appState.conversations[id]) {
+        return null;
+    }
+    const conversation = appState.conversations[id];
+    appState.currentConversationId = id;
+    appState.chatHistory = Array.isArray(conversation.messages)
+        ? conversation.messages.slice(-CHAT_HISTORY_MAX)
+        : [];
+    appState.unreadCount = Math.max(0, Number(conversation.unreadCount || 0));
+    appState.peerName = conversation.peerName || "";
+    appState.remotePersistentId = id.startsWith("pid:") ? id.slice(4) : "";
+    return conversation;
+}
+
+function resolvePeerConversation(appState, meta) {
+    meta = meta || {};
+    const normalizedPid = String(meta.persistentId || "").trim();
+    const normalizedPeerId = String(meta.peerId || "").trim();
+    const normalizedName = String(meta.peerName || "").trim();
+
+    let targetId = normalizedPid ? `pid:${normalizedPid}` : "";
+    if (!targetId && normalizedPeerId) {
+        const existingId = findConversationIdByPeerId(appState, normalizedPeerId);
+        targetId = existingId || `peer:${normalizedPeerId}`;
+    }
+    if (!targetId) {
+        return {
+            conversationId: "",
+            conversation: null,
+            migratedFromId: ""
+        };
+    }
+
+    let migratedFromId = "";
+    if (normalizedPid) {
+        migratedFromId = migrateTempConversationToPersistent(appState, targetId, normalizedPeerId);
+    }
+
+    const conversation = ensureConversation(appState, targetId);
+    if (normalizedName) {
+        conversation.peerName = normalizedName;
+    }
+    if (normalizedPeerId) {
+        const cleanPeerId = normalizedPeerId.replace(/^peer:/, "") || normalizedPeerId;
+        conversation.peerId = cleanPeerId;
+        conversation.lastPeerId = cleanPeerId;
+    }
+
+    if (migratedFromId && appState.currentConversationId === migratedFromId) {
+        syncActiveConversationView(appState, targetId);
+    }
+
+    return {
+        conversationId: targetId,
+        conversation,
+        migratedFromId
+    };
 }
 
 function ensureActiveConversation(appState) {
@@ -634,11 +740,11 @@ function migrateTempConversationToPersistent(appState, targetId, fallbackPeerId)
     const tempKeys = [];
     if (fallbackPeerId) {
         tempKeys.push(`peer:${fallbackPeerId}`);
-    }
-    if (appState.currentConversationId && appState.currentConversationId.startsWith("peer:")) {
+    } else if (appState.currentConversationId && appState.currentConversationId.startsWith("peer:")) {
         tempKeys.push(appState.currentConversationId);
     }
-    var targetConversation = ensureConversation(appState, targetId);
+    const targetConversation = ensureConversation(appState, targetId);
+    let migratedFromId = "";
     for (let i = 0; i < tempKeys.length; i += 1) {
         const tempId = tempKeys[i];
         if (!tempId || tempId === targetId || !appState.conversations[tempId]) {
@@ -653,6 +759,16 @@ function migrateTempConversationToPersistent(appState, targetId, fallbackPeerId)
         if (!targetConversation.peerName && tempConversation.peerName) {
             targetConversation.peerName = tempConversation.peerName;
         }
+        if (!targetConversation.peerId && tempConversation.peerId) {
+            targetConversation.peerId = tempConversation.peerId;
+        }
+        if (!targetConversation.lastPeerId && (tempConversation.lastPeerId || tempConversation.peerId)) {
+            targetConversation.lastPeerId = tempConversation.lastPeerId || tempConversation.peerId;
+        }
+        if (!migratedFromId) {
+            migratedFromId = tempId;
+        }
         delete appState.conversations[tempId];
     }
+    return migratedFromId;
 }

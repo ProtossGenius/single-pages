@@ -58,11 +58,29 @@ var UiFileOffer = (function () {
         var batchLabel = totalCount > 1 ? "（" + (index + 1) + "/" + totalCount + "）" : "";
         return Promise.resolve().then(function () {
             helpers.setStatus("等待对方确认接收文件" + batchLabel + "...");
-            return peerManager.sendFile(peerId, file, { kind: "file" });
+            return peerManager.sendFile(peerId, file, {
+                kind: "file",
+                onStarted: function (meta) {
+                    transferId = meta.transferId;
+                    initTransferProgress(appState, elements, {
+                        transferId: meta.transferId,
+                        peerId: meta.peerId || peerId,
+                        direction: "send",
+                        kind: "file",
+                        fileName: meta.fileName,
+                        size: meta.size,
+                        mimeType: meta.mimeType,
+                        totalChunks: meta.totalChunks
+                    });
+                }
+            });
         }).then(function (transfer) {
-            transferId = transfer.transferId;
+            if (!transferId && transfer && transfer.transferId) {
+                transferId = transfer.transferId;
+            }
             initTransferProgress(appState, elements, {
-                transferId: transfer.transferId,
+                transferId: transferId,
+                peerId: peerId,
                 direction: "send",
                 kind: "file",
                 fileName: transfer.fileName,
@@ -89,7 +107,8 @@ var UiFileOffer = (function () {
         });
     }
 
-    function appendAttachmentMessage(from, payload, appState, elements, helpers) {
+    function appendAttachmentMessage(from, payload, appState, elements, helpers, options) {
+        options = options || {};
         var kind = payload && payload.kind === "voice" ? "voice" : "file";
         var fileName = payload && payload.fileName ? String(payload.fileName) : (kind === "voice" ? "语音" : "文件");
         var size = Math.max(0, Number((payload && payload.size) || 0));
@@ -109,7 +128,8 @@ var UiFileOffer = (function () {
                 fileSize: size,
                 mimeType: mimeType,
                 blobUrl: blobUrl,
-                durationSec: durationSec
+                durationSec: durationSec,
+                conversationId: options.conversationId || ""
             });
         });
     }
@@ -229,6 +249,7 @@ var UiFileOffer = (function () {
 
         appState.transferViews[meta.transferId] = {
             id: meta.transferId,
+            peerId: meta.peerId ? String(meta.peerId).trim() : "",
             progress: progress,
             transferMeta: transferMeta,
             div: div,
@@ -248,6 +269,7 @@ var UiFileOffer = (function () {
         if (!appState.transferViews[progress.transferId]) {
             initTransferProgress(appState, elements, {
                 transferId: progress.transferId,
+                peerId: progress.peerId || "",
                 direction: progress.direction,
                 kind: progress.kind || "file",
                 fileName: progress.fileName || "未命名文件",
@@ -292,6 +314,20 @@ var UiFileOffer = (function () {
         }
     }
 
+    function clearTransferProgressForPeer(appState, peerId, summaryText) {
+        var targetPeerId = String(peerId || "").trim();
+        if (!targetPeerId || !appState || !appState.transferViews) {
+            return;
+        }
+        var ids = Object.keys(appState.transferViews);
+        for (var i = 0; i < ids.length; i += 1) {
+            var view = appState.transferViews[ids[i]];
+            if (view && view.peerId === targetPeerId) {
+                clearTransferProgress(appState, ids[i], summaryText || "已中断");
+            }
+        }
+    }
+
     function showFileOfferModal(appState, elements) {
         if (!appState.incomingFileOffer) {
             return;
@@ -320,6 +356,7 @@ var UiFileOffer = (function () {
                 peerManager.acceptIncomingFile(offer.transferId, { writable: writable });
                 initTransferProgress(appState, elements, {
                     transferId: offer.transferId,
+                    peerId: offer.peerId || "",
                     direction: "receive",
                     kind: offer.kind,
                     fileName: offer.fileName,
@@ -357,7 +394,7 @@ var UiFileOffer = (function () {
             suggestedName: offer.fileName || ("aircopy-" + Date.now()),
             types: [{
                 description: "接收文件",
-                accept: { [offer.mimeType || "application/octet-stream"]: ["." + guessExt(offer.fileName)] }
+                accept: { [offer.mimeType || "application/octet-stream"]: ["." + guessFileExtension(offer.fileName)] }
             }]
         }).then(function (handle) {
             if (!handle || typeof handle.createWritable !== "function") {
@@ -366,38 +403,6 @@ var UiFileOffer = (function () {
             return handle.createWritable();
         }).catch(function () {
             return null;
-        });
-    }
-
-    function guessExt(fileName) {
-        var name = String(fileName || "");
-        var idx = name.lastIndexOf(".");
-        if (idx <= 0 || idx === name.length - 1) {
-            return "bin";
-        }
-        return name.slice(idx + 1).toLowerCase();
-    }
-
-    function saveBlobUrlToDisk(blobUrl, fileName, mimeType, helpers) {
-        if (!window.showSaveFilePicker || !blobUrl) {
-            return Promise.resolve();
-        }
-        return fetch(blobUrl).then(function (response) {
-            return response.blob();
-        }).then(function (blob) {
-            return window.showSaveFilePicker({
-                suggestedName: fileName || ("aircopy-" + Date.now()),
-                types: [{
-                    description: "保存文件",
-                    accept: { [mimeType || blob.type || "application/octet-stream"]: ["." + guessExt(fileName)] }
-                }]
-            }).then(function (handle) {
-                return handle.createWritable().then(function (writable) {
-                    return writable.write(blob).then(function () {
-                        return writable.close();
-                    });
-                });
-            });
         });
     }
 
@@ -458,11 +463,31 @@ var UiFileOffer = (function () {
                 var transferId = "";
                 helpers.setStatus("等待对方确认接收语音...");
                 Promise.resolve().then(function () {
-                    return peerManager.sendFile(voicePeerId, blob, { kind: "voice", fileName: fileName, mimeType: mimeType });
+                    return peerManager.sendFile(voicePeerId, blob, {
+                        kind: "voice",
+                        fileName: fileName,
+                        mimeType: mimeType,
+                        onStarted: function (meta) {
+                            transferId = meta.transferId;
+                            initTransferProgress(appState, elements, {
+                                transferId: meta.transferId,
+                                peerId: meta.peerId || voicePeerId,
+                                direction: "send",
+                                kind: "voice",
+                                fileName: meta.fileName,
+                                size: meta.size,
+                                mimeType: meta.mimeType,
+                                totalChunks: meta.totalChunks
+                            });
+                        }
+                    });
                 }).then(function (transfer) {
-                    transferId = transfer.transferId;
+                    if (!transferId && transfer && transfer.transferId) {
+                        transferId = transfer.transferId;
+                    }
                     initTransferProgress(appState, elements, {
-                        transferId: transfer.transferId,
+                        transferId: transferId,
+                        peerId: voicePeerId,
                         direction: "send",
                         kind: "voice",
                         fileName: transfer.fileName,
@@ -481,6 +506,9 @@ var UiFileOffer = (function () {
                     clearTransferProgress(appState, transferId, "已发送");
                     helpers.setStatus("语音已发送。");
                 }).catch(function (error) {
+                    if (transferId) {
+                        clearTransferProgress(appState, transferId, "发送失败");
+                    }
                     helpers.setStatus("语音发送失败：" + toErrorMessage(error));
                 });
             };
@@ -526,6 +554,7 @@ var UiFileOffer = (function () {
         updateTransferProgress: updateTransferProgress,
         clearTransferProgress: clearTransferProgress,
         clearAllTransferProgress: clearAllTransferProgress,
+        clearTransferProgressForPeer: clearTransferProgressForPeer,
         showFileOfferModal: showFileOfferModal,
         closeFileOfferModal: closeFileOfferModal,
         acceptIncomingFileOffer: acceptIncomingFileOffer,

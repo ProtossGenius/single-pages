@@ -162,3 +162,57 @@ async function copyTextToClipboard(text) {
         throw new Error("浏览器拒绝剪贴板写入");
     }
 }
+
+function createRandomId(prefix, byteLength) {
+    const pre = String(prefix || "");
+    const len = Math.max(4, Number(byteLength) || 8);
+    if (typeof window !== "undefined" && window.crypto && typeof window.crypto.getRandomValues === "function") {
+        const bytes = new Uint8Array(len);
+        window.crypto.getRandomValues(bytes);
+        let hex = "";
+        for (let i = 0; i < bytes.length; i += 1) {
+            hex += bytes[i].toString(16).padStart(2, "0");
+        }
+        return `${pre}${hex}`;
+    }
+    return `${pre}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function guessFileExtension(fileName) {
+    const name = String(fileName || "");
+    const idx = name.lastIndexOf(".");
+    if (idx <= 0 || idx === name.length - 1) {
+        return "bin";
+    }
+    return name.slice(idx + 1).toLowerCase();
+}
+
+async function saveBlobUrlToDisk(blobUrl, fileName, mimeType) {
+    if (typeof window === "undefined" || !window.showSaveFilePicker || !blobUrl) {
+        return;
+    }
+    const response = await fetch(blobUrl);
+    const blob = await response.blob();
+    const ext = guessFileExtension(fileName);
+    const handle = await window.showSaveFilePicker({
+        suggestedName: fileName || `aircopy-${Date.now()}`,
+        types: [{
+            description: "保存文件",
+            accept: { [mimeType || blob.type || "application/octet-stream"]: [`.${ext}`] }
+        }]
+    });
+    const writable = await handle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+}
+
+function describeMediaSourceMode(sourceMode) {
+    const mode = String(sourceMode || "").trim().toLowerCase();
+    if (mode === "screen") {
+        return "屏幕共享";
+    }
+    if (mode === "audio") {
+        return "语音";
+    }
+    return "视频";
+}

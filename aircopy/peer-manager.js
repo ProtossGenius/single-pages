@@ -18,19 +18,72 @@ class PeerManager {
         this.localPeerId = "";
         this.displayName = "匿名用户";
         this.persistentId = "";
+        this.localInfo = {
+            displayName: this.displayName,
+            persistentId: this.persistentId
+        };
 
         /** @type {Map<string, PeerConnection>} */
         this.connections = new Map();
 
         // File transfer state (managed by FileTransferManager)
-        this.fileTransfer = null;
+        this.fileTransfer = typeof FileTransferManager === "function"
+            ? new FileTransferManager({
+                onIncomingFileOffer: (offer) => {
+                    if (this.handlers.onIncomingFileOffer) {
+                        this.handlers.onIncomingFileOffer(offer);
+                    } else if (this.fileTransfer && offer && offer.transferId) {
+                        this.fileTransfer.acceptIncomingFile(offer.transferId);
+                    }
+                },
+                onTransferProgress: (progress) => {
+                    if (this.handlers.onTransferProgress) {
+                        this.handlers.onTransferProgress(progress);
+                    }
+                },
+                onFileReceived: (payload) => {
+                    if (this.handlers.onFileReceived) {
+                        this.handlers.onFileReceived(payload);
+                    }
+                },
+                onError: (error, context) => {
+                    this._emitError(error, context);
+                }
+            })
+            : null;
 
         // Media call state (managed by MediaCallManager)
-        this.mediaCallManager = null;
+        this.mediaCallManager = typeof MediaCallManager === "function"
+            ? new MediaCallManager(null, {
+                onIncomingCall: (info) => {
+                    if (this.handlers.onIncomingCall) {
+                        this.handlers.onIncomingCall(info);
+                    }
+                },
+                onLocalStream: (stream, info) => {
+                    if (this.handlers.onLocalStream) {
+                        this.handlers.onLocalStream(stream, info);
+                    }
+                },
+                onRemoteStream: (stream, info) => {
+                    if (this.handlers.onRemoteStream) {
+                        this.handlers.onRemoteStream(stream, info);
+                    }
+                },
+                onCallState: (state) => {
+                    if (this.handlers.onCallState) {
+                        this.handlers.onCallState(state);
+                    }
+                },
+                onError: (error, context) => {
+                    this._emitError(error, context);
+                }
+            }, this.localInfo)
+            : null;
     }
 
     async init(displayName) {
-        this.displayName = displayName || "匿名用户";
+        this.setDisplayName(displayName || "匿名用户");
         this.destroy();
 
         const storedPeerId = getOrCreatePeerId();
@@ -49,27 +102,9 @@ class PeerManager {
             peer.on("open", (id) => {
                 ready = true;
                 this.localPeerId = id;
-
-                // Initialize file transfer module
-                this.fileTransfer = new FileTransferManager({
-                    onIncomingFileOffer: this.handlers.onIncomingFileOffer,
-                    onTransferProgress: this.handlers.onTransferProgress,
-                    onFileReceived: this.handlers.onFileReceived,
-                    onError: this.handlers.onError
-                });
-
-                // Initialize media call module
-                this.mediaCallManager = new MediaCallManager(peer, {
-                    onIncomingCall: this.handlers.onIncomingCall,
-                    onLocalStream: this.handlers.onLocalStream,
-                    onRemoteStream: this.handlers.onRemoteStream,
-                    onCallState: this.handlers.onCallState,
-                    onError: this.handlers.onError
-                }, {
-                    displayName: this.displayName,
-                    persistentId: this.persistentId
-                });
-
+                if (this.mediaCallManager) {
+                    this.mediaCallManager.setPeer(peer);
+                }
                 if (this.handlers.onLocalId) {
                     this.handlers.onLocalId(id);
                 }
@@ -166,6 +201,7 @@ class PeerManager {
         // Cleanup media call
         if (this.mediaCallManager) {
             this.mediaCallManager.hangup();
+            this.mediaCallManager.setPeer(null);
         }
 
         // Cleanup file transfers
@@ -205,7 +241,7 @@ class PeerManager {
 
     getStatus(peerId) {
         const pc = this.getConnection(peerId);
-        if (!pc) {
+        if (!pc || !pc.isOpen()) {
             return "offline";
         }
         return pc.status;
@@ -333,7 +369,7 @@ class PeerManager {
 
     setDisplayName(name) {
         this.displayName = name || "匿名用户";
-        // Update localInfo on all connections
+        this.localInfo.displayName = this.displayName;
         for (const [, pc] of this.connections) {
             pc.localInfo.displayName = this.displayName;
         }
@@ -341,16 +377,10 @@ class PeerManager {
 
     setPersistentId(id) {
         this.persistentId = String(id || "").trim();
+        this.localInfo.persistentId = this.persistentId;
         for (const [, pc] of this.connections) {
             pc.localInfo.persistentId = this.persistentId;
         }
-    }
-
-    // ── Backward compat: setActivePeer is a no-op (removed concept) ──
-    setActivePeer(_targetPeerId) {
-        // No-op: all connections are independently managed now.
-        // Kept for backward compatibility during migration.
-        return true;
     }
 
     // ── Internal ──
@@ -373,52 +403,82 @@ class PeerManager {
 
     _attachConnection(conn, isIncoming) {
         if (!conn) {
-            return;
+            return null;
         }
         const peerId = String(conn.peer || "").trim();
         if (!peerId) {
-            return;
+            return null;
         }
 
-        const localInfo = {
-            displayName: this.displayName,
-            persistentId: this.persistentId
-        };
+        const existing = this.connections.get(peerId);
+        if (existing) {
+            existing.close();
+            this.connections.delete(peerId);
+        }
 
         const self = this;
+        let pc = null;
+        const isCurrentPc = () => self.connections.get(peerId) === pc;
+
         const handlers = {
             onMessage: function(msg) {
+                if (!isCurrentPc()) {
+                    return;
+                }
                 if (self.handlers.onMessage) {
                     self.handlers.onMessage(msg);
                 }
             },
             onHeartbeat: function(info) {
+                if (!isCurrentPc()) {
+                    return;
+                }
                 if (self.handlers.onHeartbeat) {
                     self.handlers.onHeartbeat(info);
                 }
             },
             onPeerStatusChange: function(payload) {
+                if (!isCurrentPc()) {
+                    return;
+                }
                 if (self.handlers.onHeartbeatStatus) {
                     self.handlers.onHeartbeatStatus(payload);
                 }
             },
-            onTransferPayload: function(payload, pc) {
+            onTransferPayload: function(payload, connWrapper) {
+                if (!isCurrentPc()) {
+                    return;
+                }
                 if (self.fileTransfer) {
-                    self.fileTransfer.onTransferPayload(payload, pc);
+                    self.fileTransfer.onTransferPayload(payload, connWrapper);
                 }
             },
-            onCallHangup: function(pc) {
+            onCallHangup: function(connWrapper) {
+                if (!isCurrentPc()) {
+                    return;
+                }
                 if (self.mediaCallManager) {
-                    self.mediaCallManager.hangup({ notifyPeer: false });
+                    const activePeerId = self.mediaCallManager.activePeerId
+                        ? String(self.mediaCallManager.activePeerId).trim()
+                        : "";
+                    if (!activePeerId || activePeerId === connWrapper.peerId) {
+                        self.mediaCallManager.hangup({ notifyPeer: false });
+                    }
                 }
             },
-            onStructuredPayload: function(payload, pc) {
+            onStructuredPayload: function(payload, connWrapper) {
+                if (!isCurrentPc()) {
+                    return false;
+                }
                 if (self.handlers.onStructuredPayload) {
-                    return self.handlers.onStructuredPayload(payload, pc);
+                    return self.handlers.onStructuredPayload(payload, connWrapper);
                 }
                 return false;
             },
             onConnectionClosed: function(info) {
+                if (!isCurrentPc()) {
+                    return;
+                }
                 const closedPeerId = info && info.peerId ? String(info.peerId) : peerId;
                 self.connections.delete(closedPeerId);
 
@@ -432,16 +492,22 @@ class PeerManager {
                     self.mediaCallManager.onPeerDisconnected(closedPeerId);
                 }
 
+                const closeError = self._createManagedError(info && info.error ? info.error : null, {
+                    source: info && info.source ? info.source : "connection",
+                    code: info && info.code ? info.code : "closed",
+                    phase: "runtime",
+                    peerId: closedPeerId,
+                    reason: info && info.reason ? info.reason : "连接已断开",
+                    handledByConnectionClose: Boolean(info && info.reportError)
+                });
+
+                if (info && info.reportError && self.handlers.onError) {
+                    self.handlers.onError(closeError);
+                }
+
                 if (self.handlers.onConnectionClosed) {
-                    const closeError = self._createManagedError(null, {
-                        source: info.source || "connection",
-                        code: info.code || "closed",
-                        phase: "runtime",
-                        peerId: closedPeerId,
-                        reason: info.reason || "连接已断开"
-                    });
                     self.handlers.onConnectionClosed({
-                        reason: info.reason || "连接已断开",
+                        reason: info && info.reason ? info.reason : "连接已断开",
                         peerId: closedPeerId,
                         error: closeError
                     });
@@ -449,11 +515,13 @@ class PeerManager {
             }
         };
 
-        const pc = new PeerConnection(peerId, conn, handlers, localInfo);
+        pc = new PeerConnection(peerId, conn, handlers, this.localInfo);
+        this.connections.set(peerId, pc);
 
         conn.on("open", () => {
-            // Store in map on open
-            self.connections.set(peerId, pc);
+            if (!isCurrentPc()) {
+                return;
+            }
             pc.installHealthWatch();
             pc.sendHello();
             pc.startHeartbeat();
@@ -469,10 +537,16 @@ class PeerManager {
         });
 
         conn.on("data", function(payload) {
+            if (!isCurrentPc()) {
+                return;
+            }
             pc.onData(payload);
         });
 
         conn.on("close", function() {
+            if (!isCurrentPc()) {
+                return;
+            }
             pc._handleConnectionClosed("连接已断开", {
                 source: "data",
                 code: "closed"
@@ -480,6 +554,9 @@ class PeerManager {
         });
 
         conn.on("error", function(error) {
+            if (!isCurrentPc()) {
+                return;
+            }
             self._emitError(error, {
                 source: "data",
                 code: "connection-error",
@@ -487,6 +564,8 @@ class PeerManager {
                 phase: "runtime"
             });
         });
+
+        return pc;
     }
 
     _onIncomingCall(call) {

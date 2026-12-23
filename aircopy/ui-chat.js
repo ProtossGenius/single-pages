@@ -12,7 +12,12 @@ var UiChat = (function () {
 
     function appendMessage(appState, elements, from, text, isSystem, options) {
         options = options || {};
-        ensureActiveConversation(appState);
+        var requestedConvId = options.conversationId ? String(options.conversationId).trim() : "";
+        var currentConvId = appState && appState.currentConversationId
+            ? String(appState.currentConversationId).trim()
+            : "";
+        var isBackgroundTarget = Boolean(requestedConvId && currentConvId && requestedConvId !== currentConvId);
+
         var kind = options.kind || "text";
         var message = {
             from: from,
@@ -30,6 +35,34 @@ var UiChat = (function () {
             var systemText = normalizeMessageLogText(message.text);
             appendStatusLog(appState, "系统消息 kind=" + kind + " text=" + (systemText || "(空)"), "system-msg");
         }
+
+        if (isBackgroundTarget) {
+            var targetConversation = ensureConversation(appState, requestedConvId);
+            if (!targetConversation) {
+                return;
+            }
+            if (options.persist !== false) {
+                targetConversation.messages.push(message);
+                if (targetConversation.messages.length > CHAT_HISTORY_MAX) {
+                    targetConversation.messages = targetConversation.messages.slice(-CHAT_HISTORY_MAX);
+                }
+            }
+            if (options.markUnread === true || (options.markUnread !== false && from === "peer")) {
+                targetConversation.unreadCount = Math.max(0, Number(targetConversation.unreadCount || 0)) + 1;
+            }
+            if (options.persist !== false) {
+                persistChatState(appState);
+            }
+            if (elements) {
+                renderSessionList(appState, elements);
+            }
+            return;
+        }
+
+        if (requestedConvId && !currentConvId) {
+            appState.currentConversationId = requestedConvId;
+        }
+        ensureActiveConversation(appState);
         renderMessage(elements, message);
         if (options.persist !== false) {
             appState.chatHistory.push(message);
@@ -143,27 +176,6 @@ var UiChat = (function () {
         }
     }
 
-    async function saveBlobUrlToDisk(blobUrl, fileName, mimeType) {
-        if (!window.showSaveFilePicker || !blobUrl) { return; }
-        var response = await fetch(blobUrl);
-        var blob = await response.blob();
-        var ext = guessExt(fileName);
-        var handle = await window.showSaveFilePicker({
-            suggestedName: fileName || ("aircopy-" + Date.now()),
-            types: [{ description: "保存文件", accept: { [mimeType || blob.type || "application/octet-stream"]: ["." + ext] } }]
-        });
-        var writable = await handle.createWritable();
-        await writable.write(blob);
-        await writable.close();
-    }
-
-    function guessExt(fileName) {
-        var name = String(fileName || "");
-        var idx = name.lastIndexOf(".");
-        if (idx <= 0 || idx === name.length - 1) { return "bin"; }
-        return name.slice(idx + 1).toLowerCase();
-    }
-
     function renderHistoryFromState(appState, elements) {
         elements.chatMessages.innerHTML = "";
         for (var i = 0; i < appState.chatHistory.length; i += 1) {
@@ -271,19 +283,20 @@ var UiChat = (function () {
 
     function getConversationPresence(appState, conversation) {
         if (!conversation) { return "offline"; }
-        if (conversation.id && conversation.id === appState.currentConversationId) {
-            var normalized = normalizePeerPresence(appState.peerPresence || "offline");
-            if (normalized !== "offline") { return normalized; }
-        }
-        if (!conversation.peerId || !appState.peerManager || typeof appState.peerManager.isPeerConnected !== "function") {
+        var peerId = conversation.peerId ? String(conversation.peerId).trim() : "";
+        if (!peerId || !appState.peerManager || typeof appState.peerManager.isPeerConnected !== "function") {
+            if (conversation.id && conversation.id === appState.currentConversationId && appState.connected) {
+                return normalizePeerPresence(appState.peerPresence || "online");
+            }
             return "offline";
         }
-        var peerId = String(conversation.peerId).trim();
-        if (!peerId) { return "offline"; }
-        // Use per-peer status from PeerManager
-        var status = appState.peerManager.getStatus(peerId);
-        if (status === "online" || status === "away") { return status; }
-        return appState.peerManager.isPeerConnected(peerId) ? "online" : "offline";
+        if (!appState.peerManager.isPeerConnected(peerId)) {
+            return "offline";
+        }
+        var status = typeof appState.peerManager.getStatus === "function"
+            ? appState.peerManager.getStatus(peerId)
+            : "online";
+        return normalizePeerPresence(status === "away" ? "away" : "online");
     }
 
     function normalizePeerPresence(value) {
@@ -296,18 +309,23 @@ var UiChat = (function () {
     function selectConversation(appState, elements, conversationId) {
         var id = String(conversationId || "").trim();
         if (!id || !appState.conversations[id]) { return; }
-        if (appState.currentConversationId === id && elements.chatMessages.dataset.inited) { return; }
         var conversation = appState.conversations[id];
-        appState.currentConversationId = id;
-        appState.chatHistory = conversation.messages.slice(-CHAT_HISTORY_MAX);
-        appState.unreadCount = Math.max(0, Number(conversation.unreadCount || 0));
+        if (appState.currentConversationId === id && elements.chatMessages && elements.chatMessages.dataset.inited) {
+            setPeerPresence(appState, elements, getConversationPresence(appState, conversation));
+            updateSendControlsEnabledState(appState, elements);
+            return;
+        }
+        syncActiveConversationView(appState, id);
         setPeerName(appState, elements, conversation.peerName || "", { persist: false });
-        if (elements.chatMessages.dataset.inited) { renderHistoryFromState(appState, elements); }
+        if (elements.chatMessages && elements.chatMessages.dataset.inited) {
+            renderHistoryFromState(appState, elements);
+        }
         if (isChatActive(elements)) {
             clearUnread(appState, elements);
         } else {
             renderUnread(appState, elements);
         }
+        setPeerPresence(appState, elements, getConversationPresence(appState, conversation));
         renderSessionList(appState, elements);
         updateSendControlsEnabledState(appState, elements);
     }
@@ -351,7 +369,6 @@ var UiChat = (function () {
         appState.peerName = String(name || "").trim();
         var viewName = appState.peerName || "当前会话";
         if (elements.chatTitle) { elements.chatTitle.textContent = viewName; }
-        if (elements.peerSessionName) { elements.peerSessionName.textContent = viewName; }
         if (options.persist !== false) {
             syncConversationFromState(appState);
             persistChatState(appState);
@@ -371,20 +388,10 @@ var UiChat = (function () {
             elements.chatStatus.classList.toggle("away", next === "away");
             elements.chatStatus.classList.toggle("offline", next === "offline");
         }
-        if (elements.peerSessionStatus) {
-            elements.peerSessionStatus.textContent = statusText;
-            elements.peerSessionStatus.classList.toggle("online", next === "online");
-            elements.peerSessionStatus.classList.toggle("away", next === "away");
-            elements.peerSessionStatus.classList.toggle("offline", next === "offline");
-        }
         var showReconnect = next === "offline";
         if (elements.chatReconnect) {
             elements.chatReconnect.classList.toggle("hidden", !showReconnect);
-            elements.chatReconnect.disabled = !showReconnect || appState.manualReconnectInProgress;
-        }
-        if (elements.peerSessionReconnect) {
-            elements.peerSessionReconnect.classList.toggle("hidden", !showReconnect);
-            elements.peerSessionReconnect.disabled = !showReconnect || appState.manualReconnectInProgress;
+            elements.chatReconnect.disabled = !showReconnect || Boolean(appState.manualReconnectInProgress);
         }
     }
 
@@ -411,10 +418,6 @@ var UiChat = (function () {
         if (elements.chatUnread) {
             elements.chatUnread.textContent = view;
             elements.chatUnread.classList.toggle("hidden", count <= 0);
-        }
-        if (elements.peerSessionUnread) {
-            elements.peerSessionUnread.textContent = view;
-            elements.peerSessionUnread.classList.toggle("hidden", count <= 0);
         }
         syncConversationFromState(appState);
         persistChatState(appState);
@@ -593,9 +596,8 @@ var UiChat = (function () {
     }
 
     function playHeartbeatFloatBurst(appState, elements) {
-        if (!appState.connected) { return; }
+        if (!isCurrentConversationConnected(appState)) { return; }
         spawnStatusHeartBurst(elements.chatStatus, 8);
-        spawnStatusHeartBurst(elements.peerSessionStatus, 8);
     }
 
     function spawnStatusHeartBurst(anchor, count) {

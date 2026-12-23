@@ -30,6 +30,7 @@ class PeerConnection {
         this.remoteDisplayName = "";
         this.status = "online";
         this.helloSent = false;
+        this._closed = false;
 
         // Per-peer heartbeat state
         this.heartbeatTimer = null;
@@ -52,7 +53,17 @@ class PeerConnection {
         if (!this.conn || !this.conn.open) {
             throw new Error("连接未建立。");
         }
-        this.conn.send(payload);
+        try {
+            this.conn.send(payload);
+        } catch (error) {
+            this._handleConnectionClosed("数据发送失败，连接已断开", {
+                source: "data",
+                code: "send-failed",
+                error,
+                reportError: true
+            });
+            throw error;
+        }
     }
 
     sendIfConnected(payload) {
@@ -63,6 +74,12 @@ class PeerConnection {
             this.conn.send(payload);
             return true;
         } catch (error) {
+            this._handleConnectionClosed("数据发送失败，连接已断开", {
+                source: "data",
+                code: "send-failed",
+                error,
+                reportError: true
+            });
             return false;
         }
     }
@@ -271,6 +288,9 @@ class PeerConnection {
             this._handleHeartbeatAck(payload);
             return;
         }
+
+        // Any valid incoming data proves peer liveness and resets heartbeat misses.
+        this._markHeartbeatResponse();
 
         // File transfer and call-hangup are delegated to handlers
         if (type === "file-start" || type === "file-chunk" || type === "file-end" || type === "file-ack") {
@@ -532,6 +552,10 @@ class PeerConnection {
     // ── Lifecycle ──
 
     _handleConnectionClosed(reasonText, options) {
+        if (this._closed) {
+            return;
+        }
+        this._closed = true;
         options = options || {};
         const finalReason = reasonText || "连接已断开";
         this.clearHealthWatch();
@@ -541,18 +565,22 @@ class PeerConnection {
             try {
                 this.conn.close();
             } catch (_error) {}
+            this.conn = null;
         }
         if (this.handlers.onConnectionClosed) {
             this.handlers.onConnectionClosed({
                 reason: finalReason,
                 peerId: this.peerId,
                 source: options.source || "connection",
-                code: options.code || "closed"
+                code: options.code || "closed",
+                error: options.error || null,
+                reportError: Boolean(options.reportError)
             });
         }
     }
 
     close() {
+        this._closed = true;
         this.clearHealthWatch();
         this.stopHeartbeat();
         this.helloSent = false;

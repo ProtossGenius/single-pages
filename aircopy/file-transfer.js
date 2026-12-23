@@ -44,6 +44,18 @@ class FileTransferManager {
         const chunkSize = Math.max(8 * 1024, Number(options.chunkSize) || FILE_CHUNK_SIZE);
         const totalChunks = Math.max(1, Math.ceil(blob.size / chunkSize));
 
+        if (typeof options.onStarted === "function") {
+            options.onStarted({
+                transferId,
+                kind,
+                fileName,
+                mimeType,
+                size: blob.size,
+                totalChunks,
+                peerId: pc.peerId
+            });
+        }
+
         pc.send({
             t: "file-start",
             id: transferId,
@@ -57,7 +69,7 @@ class FileTransferManager {
             pid: pc.localInfo.persistentId || ""
         });
 
-        const ack = await this._waitTransferAck(transferId);
+        const ack = await this._waitTransferAck(transferId, pc.peerId);
         if (!ack.accepted) {
             const reason = ack.reason ? `（${ack.reason}）` : "";
             throw new Error(`对方拒绝接收${reason}`);
@@ -82,7 +94,8 @@ class FileTransferManager {
                     totalChunks,
                     kind,
                     fileName,
-                    size: blob.size
+                    size: blob.size,
+                    peerId: pc.peerId
                 });
             }
 
@@ -249,7 +262,8 @@ class FileTransferManager {
                     totalChunks: transfer.totalChunks,
                     kind: transfer.kind,
                     fileName: transfer.name,
-                    size: transfer.size
+                    size: transfer.size,
+                    peerId: transfer.peerId
                 });
             }
             return;
@@ -274,7 +288,8 @@ class FileTransferManager {
                             mimeType: transfer.mime,
                             size: transfer.size,
                             blob: null,
-                            savedToDisk: true
+                            savedToDisk: true,
+                            peerId: transfer.peerId
                         });
                         return;
                     }
@@ -294,7 +309,8 @@ class FileTransferManager {
                         mimeType: transfer.mime,
                         size: transfer.size,
                         blob,
-                        savedToDisk: false
+                        savedToDisk: false,
+                        peerId: transfer.peerId
                     });
                 })
                 .catch((error) => {
@@ -316,24 +332,25 @@ class FileTransferManager {
      * Called when a peer disconnects - cleanup transfers for that peer.
      */
     onPeerDisconnected(peerId) {
+        const normalizedPeerId = String(peerId || "").trim();
         // Reset incoming transfers from this peer
-        for (const [id, transfer] of this.incomingTransfers) {
-            if (transfer.peerId === peerId) {
+        for (const [, transfer] of this.incomingTransfers) {
+            if (!normalizedPeerId || transfer.peerId === normalizedPeerId) {
                 this._cleanupIncomingTransfer(transfer, { closeWritable: true });
             }
         }
-        // Reject outgoing acks (they share the connection)
-        this._resetOutgoingTransferAcks("连接已断开");
+        // Reject only outgoing acks targeting the disconnected peer
+        this._resetOutgoingTransferAcks("连接已断开", normalizedPeerId);
     }
 
     resetAll() {
         this._resetIncomingTransfers();
-        this._resetOutgoingTransferAcks("连接已断开");
+        this._resetOutgoingTransferAcks("连接已断开", "");
     }
 
     // ── Private ──
 
-    _waitTransferAck(transferId) {
+    _waitTransferAck(transferId, peerId) {
         return new Promise((resolve, reject) => {
             const timer = window.setTimeout(() => {
                 this.outgoingTransferAcks.delete(transferId);
@@ -341,6 +358,7 @@ class FileTransferManager {
             }, FILE_ACK_TIMEOUT_MS);
 
             this.outgoingTransferAcks.set(transferId, {
+                peerId: String(peerId || "").trim(),
                 timer,
                 resolve,
                 reject
@@ -383,12 +401,16 @@ class FileTransferManager {
         }
     }
 
-    _resetOutgoingTransferAcks(reasonText) {
+    _resetOutgoingTransferAcks(reasonText, targetPeerId) {
+        const normalizedTarget = String(targetPeerId || "").trim();
         const ids = Array.from(this.outgoingTransferAcks.keys());
         for (let i = 0; i < ids.length; i += 1) {
             const id = ids[i];
             const pending = this.outgoingTransferAcks.get(id);
             if (!pending) {
+                continue;
+            }
+            if (normalizedTarget && pending.peerId && pending.peerId !== normalizedTarget) {
                 continue;
             }
             clearTimeout(pending.timer);
@@ -411,6 +433,9 @@ class FileTransferManager {
     }
 
     _createTransferId() {
+        if (typeof createRandomId === "function") {
+            return createRandomId("f", 6);
+        }
         return `f${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
     }
 

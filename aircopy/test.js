@@ -323,43 +323,6 @@
         };
     }
 
-    function ensureLzStringPolyfill() {
-        if (typeof window.LZString !== "undefined") {
-            return;
-        }
-
-        function utf8ToBase64(str) {
-            const bytes = new TextEncoder().encode(str);
-            let binary = "";
-            for (let i = 0; i < bytes.length; i += 1) {
-                binary += String.fromCharCode(bytes[i]);
-            }
-            return btoa(binary);
-        }
-
-        function base64ToUtf8(b64) {
-            const binary = atob(b64);
-            const bytes = new Uint8Array(binary.length);
-            for (let i = 0; i < binary.length; i += 1) {
-                bytes[i] = binary.charCodeAt(i);
-            }
-            return new TextDecoder().decode(bytes);
-        }
-
-        window.LZString = {
-            compressToEncodedURIComponent(input) {
-                return encodeURIComponent(utf8ToBase64(String(input || "")));
-            },
-            decompressFromEncodedURIComponent(payload) {
-                try {
-                    return base64ToUtf8(decodeURIComponent(String(payload || "")));
-                } catch (_error) {
-                    return "";
-                }
-            }
-        };
-    }
-
     function createMockConn(peerId, options) {
         const opts = options || {};
         const handlers = {};
@@ -577,19 +540,23 @@
             const pm = new PeerManager();
             pm.peer = createMockPeer();
             pm.localPeerId = "local";
-            pm.remoteDisplayName = "old-peer";
-            pm.remotePersistentId = "pid-old";
-            pm.connection = createMockConn("remote-A", { open: true });
+            const conn = createMockConn("remote-A", { open: true });
+            const pc = pm._attachConnection(conn, false);
+            conn.emit("open");
+            pc.remoteDisplayName = "old-peer";
+            pc.remotePersistentId = "pid-old";
             const reused = pm.connect("remote-A");
             assertEqual(Boolean(reused.reused), true, "应复用已有连接");
             assertEqual(reused.peerName, "old-peer", "复用时应返回已有对端名称");
+            assertEqual(reused.peerPersistentId, "pid-old", "复用时应返回已有 persistentId");
+            pm.destroy();
         });
 
         runner.addTest("PeerManager.connect 会携带 metadata", () => {
             let capturedOptions = null;
             const pm = new PeerManager();
-            pm.displayName = "Tester";
-            pm.persistentId = "pid-1";
+            pm.setDisplayName("Tester");
+            pm.setPersistentId("pid-1");
             pm.localPeerId = "local-1";
             pm.peer = createMockPeer((target, options) => {
                 capturedOptions = options;
@@ -600,9 +567,10 @@
             assert(capturedOptions && capturedOptions.metadata, "连接参数缺少 metadata");
             assertEqual(capturedOptions.metadata.name, "Tester", "metadata.name 不正确");
             assertEqual(capturedOptions.metadata.pid, "pid-1", "metadata.pid 不正确");
+            pm.destroy();
         });
 
-        runner.addTest("PeerManager 忽略失活连接事件", () => {
+        runner.addTest("PeerManager 忽略失活/被替换连接事件且支持多端并发", () => {
             const connectedPeerIds = [];
             const received = [];
             const pm = new PeerManager({
@@ -613,13 +581,15 @@
                     received.push(message);
                 }
             });
-            pm.displayName = "Tester";
-            pm.persistentId = "pid-2";
+            pm.setDisplayName("Tester");
+            pm.setPersistentId("pid-2");
 
-            const staleConn = createMockConn("url-peer", { open: false });
-            const activeConn = createMockConn("scan-peer", { open: false });
+            const staleConn = createMockConn("peer-same", { open: false });
+            const activeConn = createMockConn("peer-same", { open: false });
+            const otherConn = createMockConn("peer-other", { open: false });
             pm._attachConnection(staleConn, false);
             pm._attachConnection(activeConn, false);
+            pm._attachConnection(otherConn, false);
 
             staleConn.open = true;
             staleConn.emit("open");
@@ -629,32 +599,68 @@
             activeConn.emit("open");
             activeConn.emit("data", { t: "text", b: "from-active" });
 
-            assertEqual(connectedPeerIds.length, 1, "失活连接不应触发 connected");
-            assertEqual(connectedPeerIds[0], "scan-peer", "应只接收当前连接的 open 事件");
-            assertEqual(received.length, 1, "失活连接不应触发消息处理");
-            assertEqual(received[0].body, "from-active", "应只处理当前连接的数据");
+            otherConn.open = true;
+            otherConn.emit("open");
+            otherConn.emit("data", { t: "text", b: "from-other" });
+
+            assertEqual(connectedPeerIds.length, 2, "仅有效连接应触发 connected");
+            assertEqual(connectedPeerIds.join(","), "peer-same,peer-other", "应支持多节点并发且忽略失活连接");
+            assertEqual(received.length, 2, "失活连接不应触发消息处理");
+            assertEqual(received[0].body, "from-active", "应处理新连接的数据");
+            assertEqual(received[1].body, "from-other", "应处理另一节点的数据");
+            pm.destroy();
         });
 
-        runner.addTest("PeerManager 心跳超时会关闭连接", () => {
+        runner.addTest("PeerManager 心跳超时会关闭连接且不重复回调", () => {
             const closed = [];
             const pm = new PeerManager({
                 onConnectionClosed(info) {
                     closed.push(info);
                 }
             });
-            pm.connection = createMockConn("remote-timeout", { open: true });
-            pm.lastHeartbeatReplyAt = Date.now() - (11 * 60 * 1000);
+            const conn = createMockConn("remote-timeout", { open: true });
+            const pc = pm._attachConnection(conn, false);
+            conn.emit("open");
+            pc.stopHeartbeat();
 
-            pm._sendHeartbeat();
+            pc.pendingHeartbeatId = "hb-old";
+            pc.heartbeatMissCount = HEARTBEAT_OFFLINE_MISS_COUNT - 1;
+            pc._sendHeartbeat();
 
-            assertEqual(pm.connection, null, "心跳超时后应清空当前连接");
-            assertEqual(closed.length, 1, "心跳超时后应触发关闭回调");
+            assertEqual(pm.getConnection("remote-timeout"), null, "心跳超时后应从 connections 移除");
+            assertEqual(closed.length, 1, "心跳超时后应仅触发一次关闭回调");
             assert(String(closed[0].reason || "").includes("心跳超时"), "关闭原因应包含心跳超时");
+            pm.destroy();
+        });
+
+        runner.addTest("PeerConnection 收到普通消息自动从 away 恢复为 online", () => {
+            const statusChanges = [];
+            const pm = new PeerManager({
+                onHeartbeatStatus(payload) {
+                    statusChanges.push(payload);
+                }
+            });
+            const conn = createMockConn("remote-recover", { open: true });
+            const pc = pm._attachConnection(conn, false);
+            conn.emit("open");
+            pc.stopHeartbeat();
+
+            pc.heartbeatMissCount = 3;
+            pc._setStatus("away");
+            assertEqual(pm.getStatus("remote-recover"), "away", "应处于 away 状态");
+
+            conn.emit("data", { t: "text", b: "ping-back", name: "PeerB", pid: "pid-b" });
+
+            assertEqual(pm.getStatus("remote-recover"), "online", "收到消息后应自动恢复 online");
+            assertEqual(pc.heartbeatMissCount, 0, "收到消息后应清零心跳丢失计数");
+            assertEqual(statusChanges[statusChanges.length - 1].status, "online", "应上报状态恢复为 online");
+            pm.destroy();
         });
 
         runner.addTest("PeerManager 页面恢复时不会因 RTC disconnected 立即断开", () => {
             const restoreHidden = setDocumentHiddenForTest(true);
             const closed = [];
+            let pm = null;
             try {
                 const peerConnection = createMockEventTarget({
                     connectionState: "connected",
@@ -663,7 +669,7 @@
                 const dataChannel = createMockEventTarget({
                     readyState: "open"
                 });
-                const pm = new PeerManager({
+                pm = new PeerManager({
                     onConnectionClosed(info) {
                         closed.push(info);
                     }
@@ -681,9 +687,10 @@
                 restoreHidden();
                 document.dispatchEvent(new Event("visibilitychange"));
 
-                assertEqual(pm.connection, conn, "切回前台时不应立即清空连接");
+                assert(pm.getConnection("remote-visibility") !== null, "切回前台时不应立即清空连接");
                 assertEqual(closed.length, 0, "切回前台时不应立即触发关闭回调");
             } finally {
+                if (pm) { pm.destroy(); }
                 restoreHidden();
             }
         });
@@ -706,7 +713,6 @@
                     closed.push(info);
                 }
             });
-            pm.lastHeartbeatReplyAt = Date.now();
             const conn = createMockConn("remote-rtc", {
                 open: false,
                 peerConnection,
@@ -719,9 +725,10 @@
             peerConnection.connectionState = "failed";
             peerConnection.emit("connectionstatechange");
 
-            assertEqual(pm.connection, conn, "RTC failed 后不应立即清空当前连接");
+            assert(pm.getConnection("remote-rtc") !== null, "RTC failed 后不应立即清空当前连接");
             assertEqual(closed.length, 0, "RTC failed 后不应立即触发关闭回调");
             assertEqual(errors.length, 0, "RTC failed 后不应立即触发错误回调");
+            pm.destroy();
         });
 
         runner.addTest("PeerManager 检测到底层 data closed 会关闭连接", () => {
@@ -750,23 +757,26 @@
             dataChannel.readyState = "closed";
             dataChannel.emit("close");
 
-            assertEqual(pm.connection, null, "data closed 后应清空当前连接");
+            assertEqual(pm.getConnection("remote-rtc"), null, "data closed 后应清空当前连接");
             assertEqual(closed.length, 1, "data closed 后应触发关闭回调");
             assert(String(closed[0].reason || "").includes("data:closed"), "关闭原因应包含 data:closed");
+            pm.destroy();
         });
 
         runner.addTest("PeerManager.sendText 封包正确", () => {
             const pm = new PeerManager();
-            pm.displayName = "Tester";
-            pm.persistentId = "pid-t";
-            pm.connection = createMockConn("remote-send", { open: true });
-            pm.sendText("hello");
-            assertEqual(pm.connection.sent.length, 1, "未发送消息");
-            const payload = pm.connection.sent[0];
+            pm.setDisplayName("Tester");
+            pm.setPersistentId("pid-t");
+            const conn = createMockConn("remote-send", { open: true });
+            pm._attachConnection(conn, false);
+            pm.sendText("remote-send", "hello");
+            assertEqual(conn.sent.length, 1, "未发送消息");
+            const payload = conn.sent[0];
             assertEqual(payload.t, "text", "消息类型错误");
             assertEqual(payload.b, "hello", "消息内容错误");
             assertEqual(payload.name, "Tester", "name 未写入");
             assertEqual(payload.pid, "pid-t", "pid 未写入");
+            pm.destroy();
         });
 
         runner.addTest("PeerManager 发送失败会统一错误并关闭连接", () => {
@@ -781,43 +791,55 @@
                 }
             });
             const conn = createMockConn("remote-send-fail", { open: true });
+            const pc = pm._attachConnection(conn, false);
             conn.send = () => {
                 throw new Error("send failed");
             };
-            pm.connection = conn;
 
-            pm._sendIfConnected({ t: "text", b: "hello" });
+            const ok = pc.sendIfConnected({ t: "text", b: "hello" });
 
+            assertEqual(ok, false, "发送失败应返回 false");
             assertEqual(errors.length, 1, "发送失败应上报一次错误");
             assertEqual(Boolean(errors[0].handledByConnectionClose), true, "错误应标记为由断链回调接管");
             assertEqual(errors[0].source, "data", "错误来源应标记为 data");
             assertEqual(closed.length, 1, "发送失败后应触发关闭回调");
             assertEqual(closed[0].error, errors[0], "关闭回调应复用同一个错误对象");
             assert(String(closed[0].reason || "").includes("发送失败"), "关闭原因应包含发送失败");
+            pm.destroy();
         });
 
-        runner.addTest("PeerManager 收到 call-hangup 会同步结束通话", () => {
+        runner.addTest("PeerManager 收到 call-hangup 会同步结束通话且隔离无关节点", () => {
             const states = [];
             const pm = new PeerManager({
                 onCallState(state) {
                     states.push(state);
                 }
             });
-            pm.connection = createMockConn("remote-call", { open: true });
+            const callConn = createMockConn("remote-call", { open: true });
+            const otherConn = createMockConn("remote-other", { open: true });
+            pm._attachConnection(callConn, false);
+            pm._attachConnection(otherConn, false);
+
             const activeCall = createMockCall({ peer: "remote-call" });
             const incomingCall = createMockCall({ peer: "remote-call" });
-            pm.mediaCall = activeCall;
-            pm.pendingIncomingCall = incomingCall;
+            pm.mediaCallManager.mediaCall = activeCall;
+            pm.mediaCallManager.pendingIncomingCall = incomingCall;
+            pm.mediaCallManager.activePeerId = "remote-call";
 
-            pm._onData({ t: "call-hangup" });
+            // Other peer sending call-hangup must not kill remote-call
+            otherConn.emit("data", { t: "call-hangup" });
+            assertEqual(pm.mediaCallManager.mediaCall, activeCall, "无关节点的 call-hangup 不应中断当前通话");
 
-            assertEqual(pm.connection.sent.length, 0, "收到 call-hangup 后不应回发挂断消息");
-            assertEqual(pm.mediaCall, null, "mediaCall 应被清理");
-            assertEqual(pm.pendingIncomingCall, null, "pendingIncomingCall 应被清理");
+            callConn.emit("data", { t: "call-hangup" });
+
+            assertEqual(callConn.sent.length, 0, "收到 call-hangup 后不应回发挂断消息");
+            assertEqual(pm.mediaCallManager.mediaCall, null, "mediaCall 应被清理");
+            assertEqual(pm.mediaCallManager.pendingIncomingCall, null, "pendingIncomingCall 应被清理");
             assertEqual(activeCall.closed, true, "进行中的通话应被关闭");
             assertEqual(incomingCall.closed, true, "待接听通话应被关闭");
             assert(states.length >= 1, "应触发 onCallState");
             assertEqual(states[states.length - 1].state, "idle", "最终状态应为 idle");
+            pm.destroy();
         });
 
         runner.addTest("PeerManager 来电未接听时对端取消会回到 idle", () => {
@@ -827,35 +849,38 @@
                     states.push(state);
                 }
             });
-            pm.connection = createMockConn("remote-call", { open: true });
             const incoming = createMockCall({ peer: "remote-call" });
 
             pm._onIncomingCall(incoming);
             incoming.close();
 
-            assertEqual(pm.pendingIncomingCall, null, "挂起来电应被清理");
+            assertEqual(pm.mediaCallManager.pendingIncomingCall, null, "挂起来电应被清理");
             assert(states.length >= 1, "应触发 onCallState");
             assertEqual(states[states.length - 1].state, "idle", "对端取消后应回到 idle");
+            pm.destroy();
         });
 
         runner.addTest("PeerManager.sendFile 输入校验", async () => {
             const pm = new PeerManager();
-            pm.connection = createMockConn("remote-file", { open: true });
+            const conn = createMockConn("remote-file", { open: true });
+            pm._attachConnection(conn, false);
             await assertRejects(async () => {
-                await pm.sendFile({ notBlob: true });
+                await pm.sendFile("remote-file", { notBlob: true });
             }, "文件对象无效");
+            pm.destroy();
         });
 
-        runner.addTest("PeerManager._toArrayBuffer 支持 TypedArray", () => {
+        runner.addTest("FileTransferManager._toArrayBuffer 支持 TypedArray", () => {
             const pm = new PeerManager();
             const bytes = new Uint8Array([10, 11, 12]);
-            const buffer = pm._toArrayBuffer(bytes);
+            const buffer = pm.fileTransfer._toArrayBuffer(bytes);
             assert(buffer instanceof ArrayBuffer, "返回值不是 ArrayBuffer");
             const read = Array.from(new Uint8Array(buffer));
             assertEqual(read.join(","), "10,11,12", "TypedArray 转换结果不正确");
+            pm.destroy();
         });
 
-        runner.addTest("PeerManager 文件接收组包与进度", async () => {
+        runner.addTest("PeerManager 文件接收组包与进度含 peerId", async () => {
             let receivedPayload = null;
             const progressList = [];
             const pm = new PeerManager({
@@ -866,9 +891,10 @@
                     progressList.push(progress);
                 }
             });
-            pm.connection = createMockConn("remote-file", { open: true });
+            const conn = createMockConn("remote-file", { open: true });
+            pm._attachConnection(conn, false);
 
-            pm._onTransferPayload({
+            conn.emit("data", {
                 t: "file-start",
                 id: "t1",
                 kind: "file",
@@ -877,18 +903,39 @@
                 size: 3,
                 totalChunks: 2
             });
-            pm._onTransferPayload({ t: "file-chunk", id: "t1", seq: 0, d: new Uint8Array([97, 98]).buffer });
-            pm._onTransferPayload({ t: "file-chunk", id: "t1", seq: 1, d: new Uint8Array([99]).buffer });
-            pm._onTransferPayload({ t: "file-end", id: "t1" });
+            conn.emit("data", { t: "file-chunk", id: "t1", seq: 0, d: new Uint8Array([97, 98]).buffer });
+            conn.emit("data", { t: "file-chunk", id: "t1", seq: 1, d: new Uint8Array([99]).buffer });
+            conn.emit("data", { t: "file-end", id: "t1" });
 
             await wait(0);
 
-            assertEqual(pm.connection.sent.length > 0, true, "未发送文件 ACK");
+            assertEqual(conn.sent.length > 0, true, "未发送文件 ACK");
             assert(receivedPayload !== null, "未触发 onFileReceived");
+            assertEqual(receivedPayload.peerId, "remote-file", "接收结果应附带 peerId");
             assert(receivedPayload.blob instanceof Blob, "接收结果缺少 Blob");
             const text = await receivedPayload.blob.text();
             assertEqual(text, "abc", "组包内容错误");
             assert(progressList.length >= 1, "未上报接收进度");
+            assertEqual(progressList[0].peerId, "remote-file", "进度回调应附带 peerId");
+            pm.destroy();
+        });
+
+        runner.addTest("FileTransferManager.onPeerDisconnected 仅清理对应节点的待确认传输", async () => {
+            const ft = new FileTransferManager();
+            let peerARejected = false;
+            let peerBRejected = false;
+            const pA = ft._waitTransferAck("tx-a", "peer-A").catch(() => { peerARejected = true; });
+            const pB = ft._waitTransferAck("tx-b", "peer-B").catch(() => { peerBRejected = true; });
+
+            ft.onPeerDisconnected("peer-B");
+            await pB;
+
+            assertEqual(peerBRejected, true, "断开节点 peer-B 的待确认传输应被取消");
+            assertEqual(peerARejected, false, "在线节点 peer-A 的待确认传输不应被误取消");
+            assert(ft.outgoingTransferAcks.has("tx-a"), "peer-A 的 ACK 等待器应保留");
+
+            ft.resetAll();
+            await pA;
         });
 
         runner.addTest("UiFileOffer.sendFiles 会顺序发送拖拽文件", async () => {
@@ -1067,71 +1114,158 @@
             assert(String(statuses[statuses.length - 1] || "").includes("AB2CD3"), "扫码模式提示应包含快捷码");
         });
 
-        runner.addTest("WebRTCManager 可用", () => {
-            assert(typeof WebRTCManager === "function", "WebRTCManager 未加载");
-            assert(typeof encodeSignal === "function", "encodeSignal 未加载");
-            assert(typeof decodeSignal === "function", "decodeSignal 未加载");
-            assert(typeof uint8ToBase64Url === "function", "uint8ToBase64Url 未加载");
-            assert(typeof base64UrlToUint8 === "function", "base64UrlToUint8 未加载");
-        });
-
-        runner.addTest("WebRTCManager.sendText 连接校验", () => {
-            const manager = new WebRTCManager();
-            assertThrows(() => manager.sendText("x"), "数据通道未连接");
-
-            let sent = "";
-            manager.dataChannel = {
-                readyState: "open",
-                send(payload) {
-                    sent = payload;
-                }
+        runner.addTest("UiChat.toggleEmojiPanel 在已连接与断开状态均可安全切换", () => {
+            const statuses = [];
+            const emojiPanel = document.createElement("div");
+            emojiPanel.className = "emoji-panel hidden";
+            const elements = { emojiPanel };
+            const appState = {
+                currentConversationId: "conv-1",
+                conversations: { "conv-1": { id: "conv-1", peerId: "peer-1", messages: [], unreadCount: 0 } },
+                connected: false,
+                setStatus(text) { statuses.push(String(text || "")); }
             };
-            manager.sendText("hello");
-            const parsed = JSON.parse(sent);
-            assertEqual(parsed.t, "text", "sendText 封包类型错误");
-            assertEqual(parsed.b, "hello", "sendText 内容错误");
+
+            UiChat.toggleEmojiPanel(appState, elements);
+            assert(emojiPanel.classList.contains("hidden"), "未连接时不应打开表情面板");
+            assert(statuses.length === 1 && statuses[0].includes("未连接"), "未连接时应提示状态");
+
+            appState.connected = true;
+            UiChat.toggleEmojiPanel(appState, elements);
+            assert(!emojiPanel.classList.contains("hidden"), "已连接时点击应打开表情面板");
+            UiChat.toggleEmojiPanel(appState, elements);
+            assert(emojiPanel.classList.contains("hidden"), "再次点击应关闭表情面板");
         });
 
-        runner.addTest("WebRTCManager._compactSdp 过滤候选", () => {
-            const manager = new WebRTCManager();
-            const rawSdp = [
-                "v=0",
-                "m=application 9 DTLS/SCTP 5000",
-                "a=candidate:1 1 udp 2122260223 10.0.0.1 5000 typ host",
-                "a=candidate:2 1 udp 2122260223 10.0.0.2 5001 typ host",
-                "a=candidate:3 1 udp 1686052607 203.0.113.1 6000 typ srflx",
-                "a=candidate:4 1 tcp 1518280447 10.0.0.3 9 typ host tcptype active",
-                ""
-            ].join("\r\n");
+        runner.addTest("多会话隔离：后台会话写入消息不劫持当前会话并累加未读", () => {
+            const chatMessages = document.createElement("div");
+            const sessionList = document.createElement("ul");
+            const elements = { chatMessages, sessionList };
+            const appState = {
+                currentConversationId: "pid:A",
+                conversations: {
+                    "pid:A": { id: "pid:A", peerName: "Alice", peerId: "AirCopyAAAAAA", unreadCount: 0, messages: [] },
+                    "pid:B": { id: "pid:B", peerName: "Bob", peerId: "AirCopyBBBBBB", unreadCount: 0, messages: [] }
+                },
+                chatHistory: [],
+                unreadCount: 0,
+                peerName: "Alice",
+                localPersistentId: "self-1",
+                statusLogs: [],
+                statusLogMax: 240
+            };
 
-            const compacted = manager._compactSdp(rawSdp);
-            assert(compacted.includes("typ srflx"), "应保留 srflx candidate");
-            assert(compacted.includes("10.0.0.1"), "应保留第一个 host candidate");
-            assert(!compacted.includes("10.0.0.2"), "应移除重复 host candidate");
-            assert(!compacted.includes(" tcptype active"), "应移除 tcp candidate");
+            UiChat.appendMessage(appState, elements, "peer", "来自 Bob 的后台消息", false, {
+                conversationId: "pid:B"
+            });
+
+            assertEqual(appState.currentConversationId, "pid:A", "后台消息不应切换当前活跃会话");
+            assertEqual(chatMessages.children.length, 0, "后台消息不应渲染进当前会话 DOM");
+            assertEqual(appState.conversations["pid:B"].messages.length, 1, "后台会话应记录该消息");
+            assertEqual(appState.conversations["pid:B"].unreadCount, 1, "后台会话应累加未读计数");
+            assertEqual(appState.conversations["pid:A"].unreadCount, 0, "当前会话未读数不应受影响");
         });
 
-        runner.addTest("WebRTC 信令 encode/decode 往返", () => {
-            ensureLzStringPolyfill();
-            const signal = { t: "offer", s: "v=0\r\n...", n: "tester" };
-            const encoded = encodeSignal(signal);
-            assert(encoded.startsWith("AIRCOPY1:"), "编码结果缺少 AirCopy 前缀");
-            const decoded = decodeSignal(encoded);
-            assertEqual(decoded.t, "offer", "解码 t 错误");
-            assertEqual(decoded.s, "v=0\r\n...", "解码 s 错误");
-            assertEqual(decoded.n, "tester", "解码 n 错误");
+        runner.addTest("ReconnectController.resolveManualReconnectTarget 优先使用当前会话 peerId", () => {
+            const appState = {
+                currentConversationId: "pid:B",
+                conversations: {
+                    "pid:A": { id: "pid:A", peerId: "AirCopyAAAAAA", lastPeerId: "AirCopyAAAAAA" },
+                    "pid:B": { id: "pid:B", peerId: "", lastPeerId: "AirCopyBBBBBB" }
+                },
+                recentNodeHint: { persistentId: "A", lastPeerId: "AirCopyAAAAAA" }
+            };
+            assertEqual(
+                ReconnectController.resolveManualReconnectTarget(appState),
+                "AirCopyBBBBBB",
+                "应优先重连当前会话的 peerId/lastPeerId"
+            );
         });
 
-        runner.addTest("decodeSignal 对非法前缀抛错", () => {
-            ensureLzStringPolyfill();
-            assertThrows(() => decodeSignal("invalid"), "不是 AirCopy 信令");
+        runner.addTest("KeepAlive 启动、活跃续期与停止清理", () => {
+            assert(typeof KeepAlive === "function", "KeepAlive 未加载");
+            const ka = new KeepAlive({ idleTimeoutMs: 60000 });
+            ka.start();
+            assertEqual(ka.isRunning(), true, "start 后应处于运行状态");
+            const before = ka._lastActivityAt;
+            ka.markActivity();
+            assert(ka._lastActivityAt >= before, "markActivity 应更新活跃时间戳");
+            ka.stop();
+            assertEqual(ka.isRunning(), false, "stop 后应停止运行");
+            assertEqual(ka._idleTimer, null, "stop 后应清理定时器");
         });
 
-        runner.addTest("base64Url 编解码往返", () => {
-            const source = new Uint8Array([1, 2, 3, 254, 255]);
-            const encoded = uint8ToBase64Url(source);
-            const decoded = base64UrlToUint8(encoded);
-            assertEqual(Array.from(decoded).join(","), Array.from(source).join(","), "base64Url 往返不一致");
+        runner.addTest("BoardModel 坐标变换、缩放、撤销重做与视野擦除", () => {
+            assert(typeof BoardModel === "object", "BoardModel 未加载");
+            const metrics = { width: 800, height: 600, rect: { left: 0, top: 0 } };
+            const viewport = { centerX: 100, centerY: -50, zoom: 2 };
+            const screen = BoardModel.worldToScreen(viewport, { x: 150, y: 0 }, metrics);
+            const roundTrip = BoardModel.screenToWorld(metrics, viewport, screen.x, screen.y);
+            assert(Math.abs(roundTrip.x - 150) < 0.001, "worldToScreen/screenToWorld X 往返不一致");
+            assert(Math.abs(roundTrip.y - 0) < 0.001, "worldToScreen/screenToWorld Y 往返不一致");
+
+            const anchor = { x: 200, y: 50 };
+            const beforeScreen = BoardModel.worldToScreen(viewport, anchor, metrics);
+            BoardModel.zoomViewportAroundPoint(viewport, anchor, 1.5);
+            const afterScreen = BoardModel.worldToScreen(viewport, anchor, metrics);
+            assert(Math.abs(beforeScreen.x - afterScreen.x) < 0.001, "围绕锚点缩放 X 漂移");
+            assert(Math.abs(beforeScreen.y - afterScreen.y) < 0.001, "围绕锚点缩放 Y 漂移");
+
+            const session = BoardModel.createEmptyBoardSession("pid:demo");
+            const p = BoardModel.ensureParticipant(session, "u1", "Tester");
+            const s1 = BoardModel.deserializeStroke({
+                id: "s1",
+                tool: "brush",
+                color: "#2563eb",
+                size: 10,
+                points: [{ x: 0, y: 0 }, { x: 10, y: 10 }]
+            }, "u1");
+            const s2 = BoardModel.deserializeStroke({
+                id: "s2",
+                tool: "brush",
+                color: "#ef4444",
+                size: 10,
+                points: [{ x: 500, y: 500 }, { x: 520, y: 520 }]
+            }, "u1");
+            p.strokes.push(s1, s2);
+            p.strokeMap[s1.id] = s1;
+            p.strokeMap[s2.id] = s2;
+            p.historyDone.push(s1.id, s2.id);
+
+            const undone = BoardModel.undoParticipantStroke(p);
+            assertEqual(undone.id, "s2", "undo 应隐藏最后一笔 s2");
+            assertEqual(s2.hidden, true, "undo 后 s2.hidden 应为 true");
+            const redone = BoardModel.redoParticipantStroke(p);
+            assertEqual(redone.id, "s2", "redo 应恢复 s2");
+            assertEqual(s2.hidden, false, "redo 后 s2.hidden 应为 false");
+
+            BoardModel.applyClearVisible(session, { left: -50, top: -50, right: 50, bottom: 50 });
+            assertEqual(s1.hidden, true, "视野内笔迹 s1 应被清空隐藏");
+            assertEqual(s2.hidden, false, "视野外笔迹 s2 不应被清空");
+        });
+
+        runner.addTest("QrRegionDetector 暗区候选框检测", () => {
+            assert(typeof QrRegionDetector === "object", "QrRegionDetector 未加载");
+            const w = 280;
+            const h = 280;
+            const whiteData = new Uint8ClampedArray(w * h * 4);
+            whiteData.fill(255);
+            const emptyCandidates = QrRegionDetector.detectDarkRegionCandidates({ data: whiteData }, w, h);
+            assertEqual(emptyCandidates.length, 0, "纯白画面不应检出候选框");
+
+            const qrData = new Uint8ClampedArray(whiteData);
+            for (let y = 80; y < 180; y += 1) {
+                for (let x = 80; x < 180; x += 1) {
+                    const idx = (y * w + x) * 4;
+                    qrData[idx] = 10;
+                    qrData[idx + 1] = 10;
+                    qrData[idx + 2] = 10;
+                    qrData[idx + 3] = 255;
+                }
+            }
+            const found = QrRegionDetector.detectDarkRegionCandidates({ data: qrData }, w, h);
+            assert(found.length >= 1, "包含暗色方形区域时应检出至少一个候选框");
+            assert(found[0].w >= 70 && found[0].h >= 70, "候选框尺寸应合理");
         });
     }
 

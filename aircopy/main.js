@@ -15,7 +15,6 @@
         zxing: ["./vendor/zxing-browser.min.js"],
         jsqr: ["./vendor/jsQR.min.js"]
     };
-    const REFRESH_RECONNECT_TIMEOUT_MS = 12000;
 
     const appState = {
         mode: "qr",
@@ -75,13 +74,14 @@
         initStages: createDefaultInitStages(),
         modeTask: Promise.resolve(),
         scannerTask: Promise.resolve(),
-        // Methods attached below for UI module access.
+        keepAlive: typeof KeepAlive === "function" ? new KeepAlive() : null,
         peerManager: null,
         setStatus: null,
         ensurePeerReady: null,
         setSessionPanelOpen: null,
         setHeaderMenuOpen: null,
         clearRefreshReconnectPending: null,
+        markRefreshReconnectPending: null,
         handleReusedConnection: null
     };
 
@@ -111,10 +111,6 @@
         copyLatestLogs: document.getElementById("copy-latest-logs"),
         clearLatestLogs: document.getElementById("clear-latest-logs"),
         statusLogMaxInput: document.getElementById("status-log-max"),
-        peerSessionName: document.getElementById("peer-session-name"),
-        peerSessionReconnect: document.getElementById("peer-session-reconnect"),
-        peerSessionStatus: document.getElementById("peer-session-status"),
-        peerSessionUnread: document.getElementById("peer-session-unread"),
         sessionToggle: document.getElementById("session-toggle"),
         chatReconnect: document.getElementById("chat-reconnect"),
         sessionBackdrop: document.getElementById("session-backdrop"),
@@ -192,28 +188,43 @@
         rejectFileOffer: document.getElementById("reject-file-offer")
     };
 
-    // ── PeerManager ──
+    const helpers = {
+        setStatus: (text) => setStatus(text),
+        isCurrentConversationConnected: () => UiChat.isCurrentConversationConnected(appState),
+        appendMessage: (from, text, isSystem, options) => UiChat.appendMessage(appState, elements, from, text, isSystem, options)
+    };
 
-    const peerManager = (typeof PeerManager === "function") ? new PeerManager({
+    // ── PeerManager & Multi-Session Event Routing ──
+
+    const peerManager = typeof PeerManager === "function" ? new PeerManager({
         onLocalId: (id) => {
             appState.localPeerId = id;
         },
         onConnected: (info) => {
-            clearRefreshReconnectPending();
-            if (info && info.peerName) {
-                UiChat.setPeerName(appState, elements, info.peerName, { persist: false });
+            ReconnectController.clearRefreshReconnectPending(appState);
+            if (appState.keepAlive) {
+                appState.keepAlive.start();
             }
+            const onSetupScreen = Boolean(elements.chatInterface && elements.chatInterface.classList.contains("hidden"));
+            const shouldActivate = onSetupScreen || !UiChat.isCurrentConversationConnected(appState);
+            const bound = bindPeerConversation(
+                info && info.peerPersistentId ? info.peerPersistentId : "",
+                info && info.peerName ? info.peerName : "",
+                info && info.peerId ? info.peerId : "",
+                { activate: shouldActivate }
+            );
             if (info) {
-                bindConversation(info.peerPersistentId || "", info.peerName || appState.peerName || "", info.peerId || "");
                 rememberPeerNode(appState, {
                     persistentId: info.peerPersistentId || "",
-                    peerName: info.peerName || appState.peerName || "",
+                    peerName: info.peerName || (bound && bound.conversation ? bound.conversation.peerName : "") || "",
                     peerId: info.peerId || ""
                 });
             }
-            setConnectionState(true);
-            UiChat.clearUnread(appState, elements);
-            UiChat.enterChatInterface(appState, elements);
+            syncConnectionState();
+            if (shouldActivate || (bound && bound.conversationId === appState.currentConversationId)) {
+                UiChat.clearUnread(appState, elements);
+                UiChat.enterChatInterface(appState, elements);
+            }
             setStatus("连接成功。");
             if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.onPeerConnected === "function") {
                 UiBoard.onPeerConnected(appState, elements, peerManager, info);
@@ -223,7 +234,6 @@
             }
         },
         onConnectionClosed: (info) => {
-            const wasConnected = appState.connected;
             const closeDetails = describePeerRuntimeError(
                 info && info.error ? info.error : (info && info.reason ? { message: info.reason, reason: info.reason } : null),
                 "连接已断开"
@@ -231,28 +241,54 @@
             const closeReason = closeDetails.reason;
             const closedPeerId = info && info.peerId ? String(info.peerId).trim() : "";
             const hiddenText = document.hidden ? "是" : "否";
-            if (wasConnected) {
-                UiChat.appendMessage(appState, elements, "system", `连接已断开：${closeReason}（页面隐藏：${hiddenText}）`, true);
-                UiChat.setPeerName(appState, elements, "", { persist: false });
-                appState.remotePersistentId = "";
-                appState.remoteMediaSourceMode = "audio";
-                setConnectionState(false);
+            const affectedConvId = closedPeerId
+                ? (findConversationIdByPeerId(appState, closedPeerId) || appState.currentConversationId)
+                : appState.currentConversationId;
+            const isCurrentAffected = Boolean(affectedConvId && affectedConvId === appState.currentConversationId);
+
+            if (affectedConvId && appState.conversations[affectedConvId]) {
+                UiChat.appendMessage(
+                    appState,
+                    elements,
+                    "system",
+                    `连接已断开：${closeReason}（页面隐藏：${hiddenText}）`,
+                    true,
+                    { conversationId: affectedConvId, markUnread: false }
+                );
+            }
+
+            if (closedPeerId) {
+                UiFileOffer.clearTransferProgressForPeer(appState, closedPeerId, "已中断");
+            } else {
                 UiFileOffer.clearAllTransferProgress(appState);
-                UiVideo.resetVideoUI(appState, elements, "未开始");
+            }
+
+            if (appState.incomingFileOffer && (!closedPeerId || appState.incomingFileOffer.peerId === closedPeerId)) {
                 UiFileOffer.closeFileOfferModal(appState, elements);
-                if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.handlePeerDisconnected === "function") {
-                    UiBoard.handlePeerDisconnected(appState, elements, info);
+            }
+
+            if (!peerManager || !peerManager.hasAnyConnection()) {
+                if (appState.keepAlive) {
+                    appState.keepAlive.stop();
                 }
             }
-            if (wasConnected) {
+
+            if (isCurrentAffected) {
+                appState.remoteMediaSourceMode = "audio";
+                UiVideo.resetVideoUI(appState, elements, "未开始");
                 setStatus(`连接已断开：${closeReason}（页面隐藏：${hiddenText}），可点击重连或重新扫码连接。`);
             }
-            if (isRefreshReconnectPendingForPeer(closedPeerId)) {
-                handleRefreshReconnectFailure(closeReason);
+
+            syncConnectionState();
+            if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.handlePeerDisconnected === "function") {
+                UiBoard.handlePeerDisconnected(appState, elements, info);
+            }
+            if (ReconnectController.isRefreshReconnectPendingForPeer(appState, closedPeerId)) {
+                ReconnectController.handleRefreshReconnectFailure(appState, elements, closeReason);
                 return;
             }
             if (closedPeerId && appState.autoReconnectPeers && appState.autoReconnectPeers[closedPeerId]) {
-                handleAutoReconnectPeerFailure(closedPeerId, closeReason);
+                ReconnectController.handleAutoReconnectPeerFailure(appState, elements, closedPeerId, closeReason);
             }
             UiChat.renderSessionList(appState, elements);
         },
@@ -265,46 +301,69 @@
             if (details.source === "peer" && appState.connected) {
                 return;
             }
-            if (isRefreshReconnectPendingForPeer(details.peerId)) {
-                handleRefreshReconnectFailure(details.message);
+            if (ReconnectController.isRefreshReconnectPendingForPeer(appState, details.peerId)) {
+                ReconnectController.handleRefreshReconnectFailure(appState, elements, details.message);
                 return;
             }
             if (details.peerId && appState.autoReconnectPeers && appState.autoReconnectPeers[details.peerId]) {
-                handleAutoReconnectPeerFailure(details.peerId, details.message);
+                ReconnectController.handleAutoReconnectPeerFailure(appState, elements, details.peerId, details.message);
                 return;
             }
             setStatus(`连接异常：${details.message}`);
         },
         onMessage: (message) => {
             UiChat.logPeerMessageTraffic(appState, "in", message);
+            if (appState.keepAlive) {
+                appState.keepAlive.markActivity();
+            }
             const remotePersistentId = message && message.persistentId ? String(message.persistentId) : "";
+            const senderPeerId = message && message.peerId ? String(message.peerId) : "";
+            const senderName = message && message.name ? String(message.name) : "";
+            const bound = bindPeerConversation(remotePersistentId, senderName, senderPeerId, {
+                activate: !appState.currentConversationId
+            });
+            const targetConvId = (bound && bound.conversationId) || appState.currentConversationId;
             if (remotePersistentId) {
-                bindConversation(remotePersistentId, message.name || appState.peerName || "", message.peerId || "");
                 rememberPeerNode(appState, {
                     persistentId: remotePersistentId,
-                    peerName: message.name || appState.peerName || "",
-                    peerId: message.peerId || ""
+                    peerName: senderName || (bound && bound.conversation ? bound.conversation.peerName : ""),
+                    peerId: senderPeerId
                 });
             }
-            if (!appState.connected && peerManager && typeof peerManager.hasAnyConnection === "function" && peerManager.hasAnyConnection()) {
-                setConnectionState(true);
-            }
+            syncConnectionState();
+
+            const isCurrent = targetConvId === appState.currentConversationId;
             if (message.type === "hello") {
-                const remoteName = message.name || appState.peerName || "对方";
-                UiChat.setPeerName(appState, elements, remoteName);
-                UiChat.appendMessage(appState, elements, "system", `hello ${getDisplayName()} 与 ${remoteName}`, true);
-                UiChat.markUnreadIfNeeded(appState, elements, true);
+                const remoteName = senderName || (bound && bound.conversation ? bound.conversation.peerName : "") || "对方";
+                if (isCurrent) {
+                    UiChat.setPeerName(appState, elements, remoteName);
+                    UiChat.appendMessage(appState, elements, "system", `hello ${getDisplayName()} 与 ${remoteName}`, true);
+                    UiChat.markUnreadIfNeeded(appState, elements, true);
+                } else {
+                    UiChat.appendMessage(appState, elements, "system", `hello ${getDisplayName()} 与 ${remoteName}`, true, {
+                        conversationId: targetConvId,
+                        markUnread: true
+                    });
+                }
                 return;
             }
-            UiChat.appendMessage(appState, elements, message.from, message.body, message.type === "hello");
-            UiChat.markUnreadIfNeeded(appState, elements, message.from === "peer");
+
+            if (isCurrent) {
+                UiChat.appendMessage(appState, elements, message.from, message.body, false);
+                UiChat.markUnreadIfNeeded(appState, elements, message.from === "peer");
+            } else {
+                UiChat.appendMessage(appState, elements, message.from, message.body, false, {
+                    conversationId: targetConvId,
+                    markUnread: message.from === "peer"
+                });
+            }
         },
         onStructuredPayload: (payload, pc) => {
             if (!payload || !payload.t) {
                 return false;
             }
             if (payload.t === "media-state") {
-                appState.remoteMediaSourceMode = payload && payload.sourceMode ? String(payload.sourceMode) : "audio";
+                appState.remoteMediaSourceMode = payload.sourceMode ? String(payload.sourceMode) : "audio";
                 if (payload.state === "idle" && elements.remoteVideo) {
                     elements.remoteVideo.srcObject = null;
                 }
@@ -323,11 +382,19 @@
             return false;
         },
         onHeartbeat: (info) => {
+            if (appState.keepAlive) {
+                appState.keepAlive.markActivity();
+            }
             handleHeartbeatPing(info);
         },
         onHeartbeatStatus: (payload) => {
             const status = payload && payload.status ? String(payload.status) : "online";
-            UiChat.setPeerPresence(appState, elements, status === "away" ? "away" : "online");
+            const peerId = payload && payload.peerId ? String(payload.peerId).trim() : "";
+            const currentConv = appState.conversations[appState.currentConversationId];
+            const currentPeerId = currentConv && currentConv.peerId ? String(currentConv.peerId).trim() : "";
+            if (!peerId || (currentPeerId && currentPeerId === peerId)) {
+                UiChat.setPeerPresence(appState, elements, status);
+            }
             UiChat.renderSessionList(appState, elements);
         },
         onIncomingFileOffer: (offer) => {
@@ -339,10 +406,20 @@
         },
         onFileReceived: async (payload) => {
             UiFileOffer.clearTransferProgress(appState, payload.transferId);
-            await UiFileOffer.appendAttachmentMessage("peer", payload, appState, elements, helpers);
-            UiChat.markUnreadIfNeeded(appState, elements, true);
+            const targetConvId = payload && payload.peerId
+                ? (findConversationIdByPeerId(appState, payload.peerId) || appState.currentConversationId)
+                : appState.currentConversationId;
+            await UiFileOffer.appendAttachmentMessage("peer", payload, appState, elements, helpers, {
+                conversationId: targetConvId
+            });
+            if (targetConvId === appState.currentConversationId) {
+                UiChat.markUnreadIfNeeded(appState, elements, true);
+            }
             if (payload.savedToDisk) {
-                UiChat.appendMessage(appState, elements, "system", `文件已保存到本地：${payload.fileName}`, true);
+                UiChat.appendMessage(appState, elements, "system", `文件已保存到本地：${payload.fileName}`, true, {
+                    conversationId: targetConvId,
+                    markUnread: false
+                });
             } else if (payload.kind === "voice") {
                 setStatus(`收到语音：${payload.fileName}`);
             } else {
@@ -356,7 +433,10 @@
                 ? String(info.metadata.sourceMode)
                 : "camera";
             const callerName = info && info.metadata && info.metadata.name ? String(info.metadata.name) : (appState.peerName || "对方");
-            UiVideo.setVideoStatus(elements, `${callerName} 邀请${appState.remoteMediaSourceMode === "screen" ? "屏幕共享" : (appState.remoteMediaSourceMode === "audio" ? "语音通话" : "视频通话")}`);
+            const modeText = appState.remoteMediaSourceMode === "screen"
+                ? "屏幕共享"
+                : `${describeMediaSourceMode(appState.remoteMediaSourceMode)}通话`;
+            UiVideo.setVideoStatus(elements, `${callerName} 邀请${modeText}`);
             UiVideo.openVideoModal(appState, elements, { incoming: true });
             UiVideo.updateVideoButton(appState, elements);
             if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.updateBoardMediaUI === "function") {
@@ -367,8 +447,7 @@
             appState.localMediaSourceMode = info && info.sourceMode ? String(info.sourceMode) : appState.localMediaSourceMode;
             elements.localVideo.srcObject = stream || null;
             if (elements.localVideo && elements.localVideo.parentElement) {
-                const noVideo = !info || !info.hasVideoTrack;
-                elements.localVideo.parentElement.classList.toggle("video-off", noVideo);
+                elements.localVideo.parentElement.classList.toggle("video-off", !info || !info.hasVideoTrack);
             }
             UiVideo.applyLocalMediaTrackToggles(elements);
             UiVideo.ensureVideoPlayback(elements.localVideo, appState, helpers, { muted: true });
@@ -379,8 +458,7 @@
         onRemoteStream: (stream, info) => {
             elements.remoteVideo.srcObject = stream || null;
             if (elements.remoteVideo && elements.remoteVideo.parentElement) {
-                const noVideo = !info || !info.hasVideoTrack;
-                elements.remoteVideo.parentElement.classList.toggle("video-off", noVideo);
+                elements.remoteVideo.parentElement.classList.toggle("video-off", !info || !info.hasVideoTrack);
             }
             UiVideo.ensureVideoPlayback(elements.remoteVideo, appState, helpers, { muted: false });
             if (stream) {
@@ -395,17 +473,15 @@
             if (state && state.sourceMode) {
                 appState.localMediaSourceMode = String(state.sourceMode);
             }
-            const sourceLabel = appState.localMediaSourceMode === "screen"
-                ? "屏幕共享"
-                : (appState.localMediaSourceMode === "audio" ? "语音" : "视频");
+            const sourceLabel = describeMediaSourceMode(appState.localMediaSourceMode);
             if (next === "calling") {
-                UiVideo.setVideoStatus(elements, sourceLabel + "呼叫中...");
+                UiVideo.setVideoStatus(elements, `${sourceLabel}呼叫中...`);
                 appState.videoState = "calling";
             } else if (next === "connecting") {
-                UiVideo.setVideoStatus(elements, sourceLabel + "连接中...");
+                UiVideo.setVideoStatus(elements, `${sourceLabel}连接中...`);
                 appState.videoState = "connecting";
             } else if (next === "connected") {
-                UiVideo.setVideoStatus(elements, sourceLabel + "进行中");
+                UiVideo.setVideoStatus(elements, `${sourceLabel}进行中`);
                 appState.videoState = "connected";
             } else if (next === "rejected") {
                 UiVideo.setVideoStatus(elements, "对方未接听");
@@ -434,37 +510,28 @@
     }) : null;
 
     appState.peerManager = peerManager;
-
-    // Helpers object for UiFileOffer / UiVideo.
-    const helpers = {
-        setStatus: (text) => setStatus(text),
-        isCurrentConversationConnected: () => UiChat.isCurrentConversationConnected(appState),
-        appendMessage: (from, text, isSystem, options) => UiChat.appendMessage(appState, elements, from, text, isSystem, options)
-    };
-
-    // Attach methods to appState for UI module callbacks.
     appState.setStatus = (text) => setStatus(text);
     appState.ensurePeerReady = () => ensurePeerReady();
     appState.setSessionPanelOpen = (open) => setSessionPanelOpen(open);
     appState.setHeaderMenuOpen = (open) => setHeaderMenuOpen(open);
-    appState.clearRefreshReconnectPending = () => clearRefreshReconnectPending();
-    appState.markRefreshReconnectPending = (targetPeerId, options) => markRefreshReconnectPending(targetPeerId, options);
-    appState.handleReusedConnection = (remotePeerId, connectResult) => {
-        const knownPersistentId = appState.remotePersistentId || connectResult.peerPersistentId || "";
-        const knownPeerName = connectResult.peerName || appState.peerName || "";
-        bindConversation(knownPersistentId, knownPeerName, remotePeerId);
+    appState.clearRefreshReconnectPending = () => ReconnectController.clearRefreshReconnectPending(appState);
+    appState.markRefreshReconnectPending = (targetPeerId, options) => ReconnectController.markRefreshReconnectPending(appState, elements, targetPeerId, options);
+    appState.handleReusedConnection = (remotePeerId, connectResult, statusText) => {
+        const knownPersistentId = connectResult && connectResult.peerPersistentId ? connectResult.peerPersistentId : "";
+        const knownPeerName = connectResult && connectResult.peerName ? connectResult.peerName : "";
+        bindPeerConversation(knownPersistentId, knownPeerName, remotePeerId, { activate: true });
         rememberPeerNode(appState, {
-            persistentId: knownPersistentId,
-            peerName: knownPeerName,
+            persistentId: knownPersistentId || appState.remotePersistentId,
+            peerName: knownPeerName || appState.peerName,
             peerId: remotePeerId
         });
-        setConnectionState(true);
+        syncConnectionState();
         UiChat.clearUnread(appState, elements);
         UiChat.enterChatInterface(appState, elements);
-        setStatus("已连接到该节点，已打开对应会话。");
+        setStatus(statusText || "已连接到该节点，已打开对应会话。");
     };
 
-    // ── Error handlers ──
+    // ── Global Error Traps & Bootstrap ──
 
     window.addEventListener("error", (event) => {
         const reason = event && event.error ? toErrorMessage(event.error) : (event && event.message ? String(event.message) : "未知脚本错误");
@@ -476,8 +543,6 @@
         console.error("[AirCopy][UnhandledPromise]", reason, event && event.reason ? event.reason : "");
         setStatus(`初始化失败：${reason}`);
     });
-
-    // ── Init ──
 
     void init().catch((error) => {
         console.error("[AirCopy][InitError]", error);
@@ -495,6 +560,7 @@
         loadBoardPreferences(appState);
         renderBaseUrlText();
         setInitStage("location", "success", "已读取当前页面链接");
+
         if (!peerManager) {
             const detail = "PeerManager 脚本未加载，请确认 peer-manager.js 可访问";
             setInitStage("peer", "error", detail);
@@ -506,6 +572,7 @@
         if (!validateRuntimeDependencies()) {
             return;
         }
+
         const seed = Math.floor(Math.random() * 9000 + 1000);
         elements.displayName.value = `用户_${seed}`;
         peerManager.setDisplayName(getDisplayName());
@@ -515,20 +582,15 @@
         }
 
         bindEventListeners();
-
         updateLayoutMode();
         UiChat.initEmojiPanel(appState, elements);
         UiVideo.syncVideoPrefForCurrentPeer(appState, elements);
         UiVideo.setScreenShareAvailability(elements, Boolean(
-            navigator.mediaDevices
-            && typeof navigator.mediaDevices.getDisplayMedia === "function"
+            navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === "function"
         ));
-        if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.onConversationChanged === "function") {
-            UiBoard.onConversationChanged(appState, elements);
-        }
         setSettingsPanelOpen(false);
         setHeaderMenuOpen(false);
-        setConnectionState(false);
+        syncConnectionState();
         UiVideo.updateVideoButton(appState, elements);
 
         loadPersistedChatState(appState);
@@ -539,7 +601,6 @@
         if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.onConversationChanged === "function") {
             UiBoard.onConversationChanged(appState, elements);
         }
-
         if (elements.statusLogMaxInput) {
             elements.statusLogMaxInput.value = String(appState.statusLogMax);
         }
@@ -548,18 +609,19 @@
         const isMobile = /Android|webOS|iPhone|iPod|iPad|Mobile/i.test(navigator.userAgent);
         const initialMode = getPreferredConnectorMode(appState, isMobile ? "scanner" : "qr");
         setInitStage("bootstrap", "success", "基础页面初始化完成");
+
         void (async () => {
             void warmupPeerForShortcut();
             await UiConnector.setMode(appState, elements, initialMode, { force: true });
-            const hasUrlPeerTarget = await tryConnectToUrlPeerIdOnFirstLoad();
+            const hasUrlPeerTarget = await ReconnectController.tryConnectToUrlPeerIdOnFirstLoad(appState, elements, peerManager);
             if (!hasUrlPeerTarget) {
-                await tryRefreshReconnectFromPersistedNode();
+                await ReconnectController.tryRefreshReconnectFromPersistedNode(appState, elements, peerManager);
             }
-            await tryReconnectAllPersistedConversations();
+            await ReconnectController.tryReconnectAllPersistedConversations(appState, elements, peerManager);
         })();
     }
 
-    // ── Event Listeners ──
+    // ── Event Binding ──
 
     function bindEventListeners() {
         elements.displayName.addEventListener("input", () => {
@@ -569,8 +631,7 @@
             }
         });
         elements.toggleMethod.addEventListener("click", () => {
-            const nextMode = appState.mode === "qr" ? "scanner" : "qr";
-            UiConnector.setMode(appState, elements, nextMode);
+            UiConnector.setMode(appState, elements, appState.mode === "qr" ? "scanner" : "qr");
         });
         elements.scanTrigger.addEventListener("click", () => {
             if (appState.scannerRunning) {
@@ -579,9 +640,7 @@
                 UiConnector.startScan(appState, elements);
             }
         });
-        elements.regenOffer.addEventListener("click", () => {
-            UiConnector.regenerateOffer(appState, elements);
-        });
+        elements.regenOffer.addEventListener("click", () => UiConnector.regenerateOffer(appState, elements));
         if (elements.shortcutCodeInput) {
             elements.shortcutCodeInput.addEventListener("input", () => {
                 elements.shortcutCodeInput.value = sanitizeShortcutCodeInput(elements.shortcutCodeInput.value, PEER_ID_SHORTCUT_LENGTH);
@@ -598,21 +657,16 @@
                 void UiConnector.connectByShortcutCode(appState, elements, elements.shortcutCodeInput ? elements.shortcutCodeInput.value : "");
             });
         }
-        elements.backToChat.addEventListener("click", () => {
-            UiChat.showChatScreen(elements);
-        });
+        elements.backToChat.addEventListener("click", () => UiChat.showChatScreen(elements));
         elements.enlargeQr.addEventListener("click", () => UiConnector.openQrModal(appState, elements));
         elements.qrcode.addEventListener("dblclick", () => UiConnector.openQrModal(appState, elements));
         elements.qrModalClose.addEventListener("click", () => UiConnector.closeQrModal(elements));
         elements.qrModal.addEventListener("click", (event) => {
-            if (event.target === elements.qrModal) {
-                UiConnector.closeQrModal(elements);
-            }
+            if (event.target === elements.qrModal) { UiConnector.closeQrModal(elements); }
         });
+
         elements.sessionToggle.addEventListener("click", toggleSessionPanel);
-        elements.sessionBackdrop.addEventListener("click", () => {
-            setSessionPanelOpen(false);
-        });
+        elements.sessionBackdrop.addEventListener("click", () => setSessionPanelOpen(false));
         if (elements.chatMenuToggle) {
             elements.chatMenuToggle.addEventListener("click", (event) => {
                 event.stopPropagation();
@@ -641,33 +695,25 @@
                     UiBoard.onConversationChanged(appState, elements);
                 }
                 UiChat.clearUnread(appState, elements);
-                if (appState.isMobileLayout) {
-                    setSessionPanelOpen(false);
-                }
+                if (appState.isMobileLayout) { setSessionPanelOpen(false); }
             });
         }
         if (elements.settingsToggle) {
-            elements.settingsToggle.addEventListener("click", () => {
-                setSettingsPanelOpen(!appState.settingsOpen);
-            });
+            elements.settingsToggle.addEventListener("click", () => setSettingsPanelOpen(!appState.settingsOpen));
         }
         if (elements.statusLogMaxInput) {
-            elements.statusLogMaxInput.addEventListener("change", () => {
+            const syncLogMaxInput = (notify) => {
                 const previous = appState.statusLogMax;
                 setStatusLogMax(appState, elements.statusLogMaxInput.value);
                 if (elements.statusLogMaxInput.value !== String(appState.statusLogMax)) {
                     elements.statusLogMaxInput.value = String(appState.statusLogMax);
                 }
-                if (appState.statusLogMax !== previous) {
+                if (notify && appState.statusLogMax !== previous) {
                     setStatus(`日志保留上限已设置为 ${appState.statusLogMax} 条。`);
                 }
-            });
-            elements.statusLogMaxInput.addEventListener("blur", () => {
-                setStatusLogMax(appState, elements.statusLogMaxInput.value);
-                if (elements.statusLogMaxInput.value !== String(appState.statusLogMax)) {
-                    elements.statusLogMaxInput.value = String(appState.statusLogMax);
-                }
-            });
+            };
+            elements.statusLogMaxInput.addEventListener("change", () => syncLogMaxInput(true));
+            elements.statusLogMaxInput.addEventListener("blur", () => syncLogMaxInput(false));
         }
         if (elements.copyLatestLogs) {
             elements.copyLatestLogs.addEventListener("click", copyLatestLogs);
@@ -678,69 +724,9 @@
         if (elements.chatReconnect) {
             elements.chatReconnect.addEventListener("click", (event) => {
                 event.stopPropagation();
-                void runManualReconnect();
+                void ReconnectController.runManualReconnect(appState, elements, peerManager);
             });
         }
-        if (elements.peerSessionReconnect) {
-            elements.peerSessionReconnect.addEventListener("click", (event) => {
-                event.stopPropagation();
-                void runManualReconnect();
-            });
-        }
-
-        document.addEventListener("keydown", (event) => {
-            if (event.key === "Escape") {
-                UiConnector.closeQrModal(elements);
-                setSessionPanelOpen(false);
-                setSettingsPanelOpen(false);
-                setHeaderMenuOpen(false);
-                UiChat.closeEmojiPanel(elements);
-                UiVideo.closeVideoModal(appState, elements, { keepCall: true });
-                if (elements.boardLayerPopover && !elements.boardLayerPopover.classList.contains("hidden")) {
-                    UiBoard.toggleLayerPopover(appState, elements, false);
-                } else if (elements.boardInviteModal && !elements.boardInviteModal.classList.contains("hidden")) {
-                    UiBoard.rejectBoardInvite(appState, elements, peerManager);
-                } else if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.closeBoardModal === "function") {
-                    UiBoard.leaveBoardSession(appState, elements, peerManager);
-                }
-                if (appState.incomingFileOffer) {
-                    UiFileOffer.rejectIncomingFileOffer(appState, elements, peerManager, helpers);
-                }
-            }
-        });
-        window.addEventListener("resize", () => {
-            updateLayoutMode();
-            if (typeof UiBoard !== "undefined" && UiBoard) {
-                UiBoard.resizeBoardCanvas(elements);
-                if (typeof UiBoard.onFullscreenChanged === "function") {
-                    UiBoard.onFullscreenChanged(appState, elements);
-                }
-                UiBoard.requestRender(appState, elements);
-            }
-        });
-        window.addEventListener("orientationchange", () => {
-            if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.onFullscreenChanged === "function") {
-                UiBoard.onFullscreenChanged(appState, elements);
-            }
-        });
-        document.addEventListener("fullscreenchange", () => {
-            if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.onFullscreenChanged === "function") {
-                UiBoard.onFullscreenChanged(appState, elements);
-            }
-        });
-        document.addEventListener("webkitfullscreenchange", () => {
-            if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.onFullscreenChanged === "function") {
-                UiBoard.onFullscreenChanged(appState, elements);
-            }
-        });
-        document.addEventListener("visibilitychange", () => {
-            if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.onFullscreenChanged === "function") {
-                UiBoard.onFullscreenChanged(appState, elements);
-            }
-            if (!document.hidden) {
-                UiChat.clearUnread(appState, elements);
-            }
-        });
 
         elements.sendBtn.addEventListener("click", () => UiChat.sendCurrentMessage(appState, elements));
         elements.exitChat.addEventListener("click", () => {
@@ -760,9 +746,8 @@
         UiChat.bindFileDrop(appState, elements, {
             onDropFiles: (files) => UiFileOffer.sendFiles(files, appState, elements, peerManager, helpers)
         });
-        elements.sendEmoji.addEventListener("click", () => UiChat.toggleEmojiPanel(elements));
+        elements.sendEmoji.addEventListener("click", () => UiChat.toggleEmojiPanel(appState, elements));
         elements.recordVoice.addEventListener("click", () => UiFileOffer.toggleVoiceRecording(appState, elements, peerManager, helpers));
-        elements.boardToggle.addEventListener("click", () => UiBoard.handleBoardToggle(appState, elements, peerManager, helpers));
         elements.videoCall.addEventListener("click", () => UiVideo.toggleVideoCall(appState, elements, peerManager, helpers));
         if (elements.applyVideoSource) {
             elements.applyVideoSource.addEventListener("click", () => UiVideo.applySelectedSource(appState, elements, peerManager, helpers));
@@ -780,100 +765,8 @@
             }
         });
         elements.closeVideoModal.addEventListener("click", () => UiVideo.closeVideoModal(appState, elements, { keepCall: true }));
-        elements.localVideo.addEventListener("click", () => {
-            UiVideo.ensureVideoPlayback(elements.localVideo, appState, helpers, { muted: true });
-        });
-        elements.remoteVideo.addEventListener("click", () => {
-            UiVideo.ensureVideoPlayback(elements.remoteVideo, appState, helpers, { muted: false });
-        });
-        if (elements.closeBoardModal) {
-            elements.closeBoardModal.addEventListener("click", () => UiBoard.leaveBoardSession(appState, elements, peerManager));
-        }
-        if (elements.boardFullscreenToggle) {
-            elements.boardFullscreenToggle.addEventListener("click", () => {
-                void UiBoard.toggleFullscreen(appState, elements);
-            });
-        }
-        if (elements.boardControlsToggle) {
-            elements.boardControlsToggle.addEventListener("click", () => UiBoard.toggleControlsCollapsed(appState, elements));
-        }
-        if (elements.boardVoiceToggle) {
-            elements.boardVoiceToggle.addEventListener("click", () => {
-                void UiBoard.toggleVoice(appState, elements, peerManager, helpers);
-            });
-        }
-        if (elements.boardScreenToggle) {
-            elements.boardScreenToggle.addEventListener("click", () => {
-                void UiBoard.toggleScreenShare(appState, elements, peerManager, helpers);
-            });
-        }
-        if (elements.boardToolBrush) {
-            elements.boardToolBrush.addEventListener("click", () => UiBoard.setTool(appState, elements, "brush"));
-        }
-        if (elements.boardToolEraser) {
-            elements.boardToolEraser.addEventListener("click", () => UiBoard.setTool(appState, elements, "eraser"));
-        }
-        if (elements.boardToolLaser) {
-            elements.boardToolLaser.addEventListener("click", () => UiBoard.setTool(appState, elements, "laser"));
-        }
-        if (elements.boardToolPan) {
-            elements.boardToolPan.addEventListener("click", () => UiBoard.setTool(appState, elements, "pan"));
-        }
-        if (elements.boardUndo) {
-            elements.boardUndo.addEventListener("click", () => UiBoard.undo(appState, elements, peerManager));
-        }
-        if (elements.boardRedo) {
-            elements.boardRedo.addEventListener("click", () => UiBoard.redo(appState, elements, peerManager));
-        }
-        if (elements.boardColor) {
-            elements.boardColor.addEventListener("input", () => UiBoard.setBrushColor(appState, elements, elements.boardColor.value));
-        }
-        if (elements.boardSize) {
-            elements.boardSize.addEventListener("input", () => UiBoard.setBrushSize(appState, elements, elements.boardSize.value));
-        }
-        if (elements.boardLayerToggle) {
-            elements.boardLayerToggle.addEventListener("click", (event) => {
-                event.stopPropagation();
-                UiBoard.toggleLayerPopover(appState, elements);
-            });
-        }
-        if (elements.boardFreeView) {
-            elements.boardFreeView.addEventListener("click", () => UiBoard.setViewMode(appState, elements, peerManager, "free"));
-        }
-        if (elements.boardClearVisible) {
-            elements.boardClearVisible.addEventListener("click", () => UiBoard.clearVisible(appState, elements, peerManager));
-        }
-        if (elements.boardResetBoard) {
-            elements.boardResetBoard.addEventListener("click", () => UiBoard.resetBoard(appState, elements, peerManager));
-        }
-        if (elements.acceptBoardInvite) {
-            elements.acceptBoardInvite.addEventListener("click", () => UiBoard.acceptBoardInvite(appState, elements, peerManager, helpers));
-        }
-        if (elements.rejectBoardInvite) {
-            elements.rejectBoardInvite.addEventListener("click", () => UiBoard.rejectBoardInvite(appState, elements, peerManager));
-        }
-        const suppressBoardCanvasNativeUi = (event) => {
-            if (!appState.boardModalOpen || !event || event.cancelable === false) {
-                return;
-            }
-            event.preventDefault();
-        };
-        if (elements.boardCanvas) {
-            elements.boardCanvas.addEventListener("contextmenu", suppressBoardCanvasNativeUi);
-            elements.boardCanvas.addEventListener("selectstart", suppressBoardCanvasNativeUi);
-            elements.boardCanvas.addEventListener("dragstart", suppressBoardCanvasNativeUi);
-            elements.boardCanvas.addEventListener("dblclick", suppressBoardCanvasNativeUi);
-            elements.boardCanvas.addEventListener("click", suppressBoardCanvasNativeUi);
-            elements.boardCanvas.addEventListener("touchstart", suppressBoardCanvasNativeUi, { passive: false });
-            elements.boardCanvas.addEventListener("touchmove", suppressBoardCanvasNativeUi, { passive: false });
-            elements.boardCanvas.addEventListener("touchend", suppressBoardCanvasNativeUi, { passive: false });
-            elements.boardCanvas.addEventListener("touchcancel", suppressBoardCanvasNativeUi, { passive: false });
-            elements.boardCanvas.addEventListener("pointerdown", (event) => UiBoard.handlePointerDown(event, appState, elements, peerManager));
-            elements.boardCanvas.addEventListener("pointermove", (event) => UiBoard.handlePointerMove(event, appState, elements, peerManager));
-            elements.boardCanvas.addEventListener("pointerup", (event) => UiBoard.handlePointerUp(event, appState, elements, peerManager));
-            elements.boardCanvas.addEventListener("pointercancel", (event) => UiBoard.handlePointerUp(event, appState, elements, peerManager));
-            elements.boardCanvas.addEventListener("wheel", (event) => UiBoard.handleWheel(event, appState, elements, peerManager), { passive: false });
-        }
+        elements.localVideo.addEventListener("click", () => UiVideo.ensureVideoPlayback(elements.localVideo, appState, helpers, { muted: true }));
+        elements.remoteVideo.addEventListener("click", () => UiVideo.ensureVideoPlayback(elements.remoteVideo, appState, helpers, { muted: false }));
         elements.acceptFileOffer.addEventListener("click", () => UiFileOffer.acceptIncomingFileOffer(appState, elements, peerManager, helpers));
         elements.rejectFileOffer.addEventListener("click", () => UiFileOffer.rejectIncomingFileOffer(appState, elements, peerManager, helpers));
         elements.messageInput.addEventListener("keydown", (event) => {
@@ -882,40 +775,74 @@
                 UiChat.sendCurrentMessage(appState, elements);
             }
         });
+
+        if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.bindEvents === "function") {
+            UiBoard.bindEvents(appState, elements, peerManager, helpers);
+        }
+
+        document.addEventListener("keydown", (event) => {
+            if (event.key !== "Escape") { return; }
+            UiConnector.closeQrModal(elements);
+            setSessionPanelOpen(false);
+            setSettingsPanelOpen(false);
+            setHeaderMenuOpen(false);
+            UiChat.closeEmojiPanel(elements);
+            UiVideo.closeVideoModal(appState, elements, { keepCall: true });
+            if (elements.boardLayerPopover && !elements.boardLayerPopover.classList.contains("hidden")) {
+                UiBoard.toggleLayerPopover(appState, elements, false);
+            } else if (elements.boardInviteModal && !elements.boardInviteModal.classList.contains("hidden")) {
+                UiBoard.rejectBoardInvite(appState, elements, peerManager);
+            } else if (appState.boardModalOpen && typeof UiBoard !== "undefined" && UiBoard) {
+                UiBoard.leaveBoardSession(appState, elements, peerManager);
+            }
+            if (appState.incomingFileOffer) {
+                UiFileOffer.rejectIncomingFileOffer(appState, elements, peerManager, helpers);
+            }
+        });
+
+        window.addEventListener("resize", () => {
+            updateLayoutMode();
+            if (typeof UiBoard !== "undefined" && UiBoard) {
+                UiBoard.resizeBoardCanvas(elements);
+                UiBoard.onFullscreenChanged(appState, elements);
+                UiBoard.requestRender(appState, elements);
+            }
+        });
+        window.addEventListener("orientationchange", () => {
+            if (typeof UiBoard !== "undefined" && UiBoard) { UiBoard.onFullscreenChanged(appState, elements); }
+        });
+        document.addEventListener("fullscreenchange", () => {
+            if (typeof UiBoard !== "undefined" && UiBoard) { UiBoard.onFullscreenChanged(appState, elements); }
+        });
+        document.addEventListener("webkitfullscreenchange", () => {
+            if (typeof UiBoard !== "undefined" && UiBoard) { UiBoard.onFullscreenChanged(appState, elements); }
+        });
+        document.addEventListener("visibilitychange", () => {
+            if (typeof UiBoard !== "undefined" && UiBoard) { UiBoard.onFullscreenChanged(appState, elements); }
+            if (!document.hidden) { UiChat.clearUnread(appState, elements); }
+        });
+
         document.addEventListener("click", (event) => {
             const target = event.target;
-            const insideSettings =
-                target instanceof HTMLElement &&
-                target.closest &&
-                (target.closest("#sidebar-settings") || target.closest("#settings-toggle"));
-            if (appState.settingsOpen && !insideSettings) {
-                setSettingsPanelOpen(false);
+            if (target instanceof HTMLElement && target.closest) {
+                if (appState.settingsOpen && !target.closest("#sidebar-settings") && !target.closest("#settings-toggle")) {
+                    setSettingsPanelOpen(false);
+                }
+                if (appState.headerMenuOpen && !target.closest("#chat-menu") && !target.closest("#chat-menu-toggle")) {
+                    setHeaderMenuOpen(false);
+                }
+                if (typeof UiBoard !== "undefined" && UiBoard) {
+                    UiBoard.handleDocumentClick(appState, elements, event);
+                }
+                if (elements.emojiPanel && !elements.emojiPanel.classList.contains("hidden")
+                    && !target.closest("#emoji-panel") && !target.closest("#send-emoji")) {
+                    UiChat.closeEmojiPanel(elements);
+                }
             }
-            const insideHeaderMenu =
-                target instanceof HTMLElement &&
-                target.closest &&
-                (target.closest("#chat-menu") || target.closest("#chat-menu-toggle"));
-            if (appState.headerMenuOpen && !insideHeaderMenu) {
-                setHeaderMenuOpen(false);
-            }
-            if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.handleDocumentClick === "function") {
-                UiBoard.handleDocumentClick(appState, elements, event);
-            }
-            if (!elements.emojiPanel || elements.emojiPanel.classList.contains("hidden")) {
-                return;
-            }
-            if (
-                target instanceof HTMLElement &&
-                target.closest &&
-                (target.closest("#emoji-panel") || target.closest("#send-emoji"))
-            ) {
-                return;
-            }
-            UiChat.closeEmojiPanel(elements);
         });
     }
 
-    // ── Init Stages ──
+    // ── Dependencies & Init Stages ──
 
     function createDefaultInitStages() {
         return INIT_STAGE_ORDER.reduce((result, stage) => {
@@ -927,16 +854,11 @@
     function setInitStage(stage, state, detail = "") {
         if (!appState.initStages[stage]) { return; }
         appState.initStages[stage] = { state: state || "pending", detail: detail ? String(detail) : "" };
-        const stageLabel = INIT_STAGE_LABELS[stage] || stage;
         const markers = { success: "✓", running: "…", error: "✗" };
         const stateLabels = { success: "完成", running: "进行中", error: "失败" };
-        const marker = markers[state] || "·";
-        const stateLabel = stateLabels[state] || "等待";
         const detailText = detail ? ` | ${detail}` : "";
-        console.info(`[AirCopy][Init] ${marker} ${stageLabel} ${stateLabel}${detailText}`);
+        console.info(`[AirCopy][Init] ${markers[state] || "·"} ${INIT_STAGE_LABELS[stage] || stage} ${stateLabels[state] || "等待"}${detailText}`);
     }
-
-    // ── Dependencies ──
 
     function getHostFromUrl(url) {
         try { return new URL(String(url)).host || String(url); }
@@ -972,8 +894,6 @@
     }
 
     function hasPeerDependency() { return typeof window.Peer === "function"; }
-    function hasFileTransferDependency() { return typeof FileTransferManager === "function"; }
-    function hasMediaCallDependency() { return typeof MediaCallManager === "function"; }
 
     async function loadRuntimeDependencies() {
         setInitStage("dependency", "running", "开始加载第三方依赖");
@@ -993,8 +913,8 @@
         const missingCore = [];
         if (!hasPeerDependency()) { missingCore.push("PeerJS"); }
         if (!UiConnector.hasQrDependency()) { missingCore.push("QRCode"); }
-        if (!hasFileTransferDependency()) { missingCore.push("FileTransferManager（file-transfer.js）"); }
-        if (!hasMediaCallDependency()) { missingCore.push("MediaCallManager（media-call.js）"); }
+        if (typeof FileTransferManager !== "function") { missingCore.push("FileTransferManager（file-transfer.js）"); }
+        if (typeof MediaCallManager !== "function") { missingCore.push("MediaCallManager（media-call.js）"); }
         const warnings = [];
         if (!UiConnector.hasScannerDependency()) { warnings.push("ZXing（内置扫码不可用）"); }
         if (missingCore.length > 0) {
@@ -1003,49 +923,17 @@
             setStatus(`依赖加载失败：${detail}。请检查网络或 CDN 是否可用。`);
             return false;
         }
-        const detail = warnings.length > 0 ? `可选依赖缺失：${warnings.join("，")}` : "依赖加载正常";
-        setInitStage("dependency", "success", detail);
+        setInitStage("dependency", "success", warnings.length > 0 ? `可选依赖缺失：${warnings.join("，")}` : "依赖加载正常");
         return true;
-    }
-
-    // ── URL Helpers ──
-
-    function getCurrentBaseUrl() {
-        try {
-            const url = new URL(String(window.location.href || document.URL || "").trim());
-            url.searchParams.delete("pairId");
-            url.searchParams.delete("peerId");
-            return url.toString();
-        } catch (_error) {
-            const fallback = `${String(window.location.origin || "").trim()}${String(window.location.pathname || "").trim()}`;
-            return fallback || String(window.location.href || document.URL || "").trim();
-        }
-    }
-
-    function removePeerIdParamFromCurrentUrl(expectedPeerId = "") {
-        try {
-            const parsed = new URL(String(window.location.href || document.URL || ""));
-            const urlPeerId = String(parsed.searchParams.get("peerId") || "").trim();
-            if (!urlPeerId) { return false; }
-            const expected = String(expectedPeerId || "").trim();
-            if (expected && expected !== urlPeerId) { return false; }
-            parsed.searchParams.delete("peerId");
-            const nextUrl = parsed.toString();
-            if (nextUrl !== window.location.href) {
-                window.history.replaceState(window.history.state, "", nextUrl);
-            }
-            return true;
-        } catch (_error) { return false; }
     }
 
     function renderBaseUrlText() {
         if (!elements.baseUrlText) { return; }
-        const baseUrl = String(getCurrentBaseUrl() || "").trim();
-        elements.baseUrlText.textContent = baseUrl || "(无法解析当前地址)";
+        elements.baseUrlText.textContent = String(ReconnectController.getCurrentBaseUrl() || "").trim() || "(无法解析当前地址)";
         console.info(`[AirCopy][URL] base=${elements.baseUrlText.textContent} href=${window.location.href}`);
     }
 
-    // ── Layout ──
+    // ── Layout & Menus ──
 
     function updateLayoutMode() {
         appState.isMobileLayout = window.matchMedia("(max-width: 760px)").matches;
@@ -1091,15 +979,10 @@
         }
     }
 
-    // ── Peer Ready ──
+    // ── Peer Init & Multi-Session State Sync ──
 
     async function ensurePeerReady() {
-        if (
-            appState.localPeerId
-            && peerManager
-            && typeof peerManager.isSignalingConnected === "function"
-            && peerManager.isSignalingConnected()
-        ) {
+        if (appState.localPeerId && peerManager && typeof peerManager.isSignalingConnected === "function" && peerManager.isSignalingConnected()) {
             return appState.localPeerId;
         }
         appState.localPeerId = "";
@@ -1116,7 +999,7 @@
             )
                 .then((id) => {
                     appState.localPeerId = id;
-                    setInitStage("peer", "success", `peerId=${formatPeerIdHint(id)}`);
+                    setInitStage("peer", "success", `peerId=${ReconnectController.formatPeerIdHint(id)}`);
                     return id;
                 })
                 .catch((error) => {
@@ -1138,18 +1021,16 @@
             UiConnector.updateShortcutCodeDisplay(elements, peerId);
             return peerId;
         } catch (error) {
-            appendStatusLog(appState, "快捷码节点预热失败：" + toErrorMessage(error), "shortcut");
+            appendStatusLog(appState, `快捷码节点预热失败：${toErrorMessage(error)}`, "shortcut");
             return "";
         }
     }
 
-    // ── Connection State ──
-
-    function setConnectionState(connected) {
-        appState.connected = Boolean(connected);
-        if (!appState.connected) {
+    function syncConnectionState() {
+        appState.connected = Boolean(peerManager && typeof peerManager.hasAnyConnection === "function" && peerManager.hasAnyConnection());
+        const currentConnected = UiChat.isCurrentConversationConnected(appState);
+        if (!currentConnected) {
             UiChat.closeEmojiPanel(elements);
-            UiFileOffer.closeFileOfferModal(appState, elements);
             if (appState.recordingVoice) {
                 UiFileOffer.stopVoiceRecording(appState, elements, false);
             }
@@ -1157,295 +1038,62 @@
         UiChat.updateSendControlsEnabledState(appState, elements);
         UiFileOffer.updateVoiceButton(appState, elements);
         UiVideo.updateVideoButton(appState, elements);
-        UiChat.setPeerPresence(appState, elements, appState.connected ? "online" : "offline");
+        const currentConv = appState.conversations[appState.currentConversationId];
+        const presence = currentConv ? UiChat.getConversationPresence(appState, currentConv) : "offline";
+        UiChat.setPeerPresence(appState, elements, presence);
         if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.updateBoardMediaUI === "function") {
             UiBoard.updateBoardMediaUI(appState, elements);
         }
     }
 
-    function bindConversation(remotePersistentId, peerName = "", fallbackPeerId = "") {
-        const normalizedPid = String(remotePersistentId || "").trim();
-        let targetId = normalizedPid ? `pid:${normalizedPid}` : "";
-        const fallbackId = String(fallbackPeerId || "").trim();
-        if (!targetId && fallbackId) { targetId = `peer:${fallbackId}`; }
-        if (!targetId) { return; }
-
-        if (normalizedPid) {
-            migrateTempConversationToPersistent(appState, targetId, fallbackId);
-            appState.remotePersistentId = normalizedPid;
-            if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.migrateSession === "function" && fallbackId) {
-                UiBoard.migrateSession(appState, `peer:${fallbackId}`, targetId);
+    function bindPeerConversation(remotePersistentId, peerName = "", fallbackPeerId = "", options = {}) {
+        const prevCurrentId = appState.currentConversationId;
+        const resolved = resolvePeerConversation(appState, {
+            persistentId: remotePersistentId,
+            peerName,
+            peerId: fallbackPeerId
+        });
+        if (!resolved.conversationId || !resolved.conversation) {
+            return resolved;
+        }
+        if (resolved.migratedFromId && typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.migrateSession === "function") {
+            UiBoard.migrateSession(appState, resolved.migratedFromId, resolved.conversationId);
+        }
+        const shouldActivate = Boolean(options.activate) || appState.currentConversationId === resolved.conversationId;
+        if (shouldActivate) {
+            const switched = prevCurrentId !== resolved.conversationId;
+            syncActiveConversationView(appState, resolved.conversationId);
+            UiChat.setPeerName(appState, elements, resolved.conversation.peerName || peerName || "", { persist: false });
+            UiVideo.syncVideoPrefForCurrentPeer(appState, elements);
+            if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.onConversationChanged === "function") {
+                UiBoard.onConversationChanged(appState, elements);
             }
-        }
-
-        const conversation = ensureConversation(appState, targetId);
-        if (peerName) { conversation.peerName = String(peerName); }
-        if (fallbackId) { conversation.peerId = fallbackId.replace(/^peer:/, "") || fallbackId; }
-
-        const switched = appState.currentConversationId !== targetId;
-        appState.currentConversationId = targetId;
-        appState.chatHistory = conversation.messages.slice(-CHAT_HISTORY_MAX);
-        appState.unreadCount = Math.max(0, Number(conversation.unreadCount || 0));
-        UiChat.setPeerName(appState, elements, conversation.peerName || peerName || "", { persist: false });
-        UiVideo.syncVideoPrefForCurrentPeer(appState, elements);
-        if (typeof UiBoard !== "undefined" && UiBoard && typeof UiBoard.onConversationChanged === "function") {
-            UiBoard.onConversationChanged(appState, elements);
-        }
-
-        if (switched || elements.chatMessages.dataset.inited) {
-            UiChat.renderHistoryFromState(appState, elements);
-        }
-        if (UiChat.isChatActive(elements)) {
-            UiChat.clearUnread(appState, elements);
-        } else {
-            UiChat.renderUnread(appState, elements);
+            if (switched || elements.chatMessages.dataset.inited) {
+                UiChat.renderHistoryFromState(appState, elements);
+            }
+            if (UiChat.isChatActive(elements)) {
+                UiChat.clearUnread(appState, elements);
+            } else {
+                UiChat.renderUnread(appState, elements);
+            }
+            UiChat.updateSendControlsEnabledState(appState, elements);
         }
         UiChat.renderSessionList(appState, elements);
-        UiChat.updateSendControlsEnabledState(appState, elements);
-        if (peerManager && typeof peerManager.setActivePeer === "function") {
-            const targetPeerId = conversation.peerId || (fallbackPeerId ? String(fallbackPeerId).trim() : "");
-            if (targetPeerId) { peerManager.setActivePeer(targetPeerId); }
-        }
         persistChatState(appState);
+        return resolved;
     }
-
-    // ── Reconnect Logic ──
-
-    function clearRefreshReconnectPending() {
-        if (!appState.refreshReconnectPending) { return; }
-        if (appState.refreshReconnectPending.timer) {
-            window.clearTimeout(appState.refreshReconnectPending.timer);
-        }
-        appState.refreshReconnectPending = null;
-    }
-
-    function isRefreshReconnectPending() {
-        return Boolean(appState.refreshReconnectPending && appState.refreshReconnectPending.targetPeerId);
-    }
-
-    function isRefreshReconnectPendingForPeer(peerId) {
-        if (!isRefreshReconnectPending()) { return false; }
-        const pendingTargetPeerId = String(appState.refreshReconnectPending.targetPeerId || "").trim();
-        if (!pendingTargetPeerId) { return false; }
-        const normalizedPeerId = String(peerId || "").trim();
-        if (!normalizedPeerId) { return false; }
-        return normalizedPeerId === pendingTargetPeerId;
-    }
-
-    function markRefreshReconnectPending(targetPeerId, options = {}) {
-        clearRefreshReconnectPending();
-        const normalizedTargetPeerId = String(targetPeerId || "").trim();
-        if (!normalizedTargetPeerId) { return; }
-        const timeoutMs = Math.max(1000, Number(options.timeoutMs) || REFRESH_RECONNECT_TIMEOUT_MS);
-        const pending = {
-            targetPeerId: normalizedTargetPeerId,
-            clearCachedPeerId: Boolean(options.clearCachedPeerId),
-            removeUrlPeerIdParam: Boolean(options.removeUrlPeerIdParam),
-            timer: null
-        };
-        pending.timer = window.setTimeout(() => {
-            if (appState.refreshReconnectPending && appState.refreshReconnectPending.targetPeerId === normalizedTargetPeerId) {
-                handleRefreshReconnectFailure("连接超时");
-            }
-        }, timeoutMs);
-        appState.refreshReconnectPending = pending;
-    }
-
-    function handleRefreshReconnectFailure(reasonText) {
-        const pending = appState.refreshReconnectPending;
-        if (!pending) { return; }
-        const targetPeerId = String(pending.targetPeerId || "").trim();
-        clearRefreshReconnectPending();
-        if (pending.clearCachedPeerId) { clearRecentNodePeerId(appState); }
-        if (pending.removeUrlPeerIdParam) { removePeerIdParamFromCurrentUrl(targetPeerId); }
-        const peerIdHint = formatPeerIdHint(targetPeerId);
-        const suffix = peerIdHint ? `（目标 peerId: ${peerIdHint}）` : "";
-        const clearText = pending.clearCachedPeerId ? "已清除缓存 peerId，不再自动重连。" : "本次不会自动重连。";
-        const message = `重连失败${suffix}：${toErrorMessage(reasonText)}。${clearText}`;
-        UiChat.appendMessage(appState, elements, "system", message, true);
-        setStatus(message);
-    }
-
-    async function runManualReconnect() {
-        if (appState.connected || appState.manualReconnectInProgress) { return false; }
-        clearRefreshReconnectPending();
-        const targetPeerId = getReconnectTargetPeerId(appState);
-        if (!targetPeerId) {
-            setStatus("没有可重连的 peerId，请重新扫码连接。");
-            return false;
-        }
-        appState.manualReconnectInProgress = true;
-        UiChat.setPeerPresence(appState, elements, appState.peerPresence);
-        try {
-            const localPeerId = await ensurePeerReady();
-            if (targetPeerId === localPeerId) {
-                clearRecentNodePeerId(appState);
-                setStatus("保存的 peerId 指向当前节点，已清除，请重新扫码连接。");
-                return false;
-            }
-            const peerIdHint = formatPeerIdHint(targetPeerId);
-            const suffix = peerIdHint ? `（目标 peerId: ${peerIdHint}）` : "";
-            setStatus(`正在重连${suffix}…`);
-            peerManager.connect(targetPeerId, { force: true });
-            return true;
-        } catch (error) {
-            setStatus(`重连失败：${toErrorMessage(error)}。`);
-            return false;
-        } finally {
-            appState.manualReconnectInProgress = false;
-            UiChat.setPeerPresence(appState, elements, appState.peerPresence);
-        }
-    }
-
-    function readUrlPeerIdTarget() {
-        try {
-            const parsed = new URL(window.location.href);
-            const hasPairIdParam = parsed.searchParams.has("pairId");
-            const hasPeerIdParam = parsed.searchParams.has("peerId");
-            const value = String(parsed.searchParams.get("pairId") || parsed.searchParams.get("peerId") || "").trim();
-            return { hasTargetParam: hasPairIdParam || hasPeerIdParam, pairId: value, sourceParam: hasPairIdParam ? "pairId" : (hasPeerIdParam ? "peerId" : "") };
-        } catch (_error) {
-            return { hasTargetParam: false, pairId: "", sourceParam: "" };
-        }
-    }
-
-    async function tryConnectToUrlPeerIdOnFirstLoad() {
-        const target = readUrlPeerIdTarget();
-        if (!target.hasTargetParam) { return false; }
-        UiConnector.setScanVisualSuccess(appState, elements, true);
-        appState.refreshReconnectAttempted = true;
-        const urlPeerId = target.pairId;
-        const sourceParam = target.sourceParam || "pairId";
-        if (!urlPeerId) {
-            if (sourceParam === "peerId") { removePeerIdParamFromCurrentUrl(); }
-            setStatus("URL 中的 pairId/peerId 为空，请重新扫码连接。");
-            return true;
-        }
-        try {
-            const localPeerId = await ensurePeerReady();
-            if (urlPeerId === localPeerId) {
-                setStatus(`URL 中的 ${sourceParam} 指向当前节点，已跳过连接。`);
-                return true;
-            }
-            markRefreshReconnectPending(urlPeerId, { clearCachedPeerId: false, removeUrlPeerIdParam: sourceParam === "peerId" });
-            const connectResult = peerManager.connect(urlPeerId);
-            if (connectResult && connectResult.reused) {
-                clearRefreshReconnectPending();
-                const knownPersistentId = appState.remotePersistentId || connectResult.peerPersistentId || "";
-                const knownPeerName = connectResult.peerName || appState.peerName || "";
-                bindConversation(knownPersistentId, knownPeerName, urlPeerId);
-                rememberPeerNode(appState, { persistentId: knownPersistentId, peerName: knownPeerName, peerId: urlPeerId });
-                setConnectionState(true);
-                UiChat.clearUnread(appState, elements);
-                UiChat.enterChatInterface(appState, elements);
-                setStatus("已连接到 URL 指定节点，已打开对应会话。");
-                return true;
-            }
-            setStatus(`检测到 URL ${sourceParam}，正在发起连接…`);
-            setSessionPanelOpen(false);
-            return true;
-        } catch (error) {
-            clearRefreshReconnectPending();
-            if (sourceParam === "peerId") { removePeerIdParamFromCurrentUrl(urlPeerId); }
-            setStatus(`URL ${sourceParam} 连接失败：${toErrorMessage(error)}。`);
-            return true;
-        }
-    }
-
-    async function tryRefreshReconnectFromPersistedNode() {
-        if (appState.refreshReconnectAttempted) { return; }
-        appState.refreshReconnectAttempted = true;
-        const hint = appState.recentNodeHint;
-        if (!hint || !hint.persistentId || !hint.lastPeerId) { return; }
-        try {
-            const targetPeerId = String(hint.lastPeerId || "").trim();
-            if (!targetPeerId) { return; }
-            const localPeerId = await ensurePeerReady();
-            if (targetPeerId === localPeerId) { clearRecentNodePeerId(appState); return; }
-            markRefreshReconnectPending(targetPeerId, { clearCachedPeerId: true, removeUrlPeerIdParam: false });
-            const connectResult = peerManager.connect(targetPeerId, { force: true });
-            if (connectResult && connectResult.reused) { clearRefreshReconnectPending(); return; }
-            const peerIdHint = formatPeerIdHint(targetPeerId);
-            const peerTitle = hint.peerName || hint.persistentId;
-            setStatus(`检测到历史节点 ${peerTitle}，正在尝试一次重连（peerId: ${peerIdHint}）…`);
-        } catch (error) {
-            if (isRefreshReconnectPending()) { handleRefreshReconnectFailure(error); return; }
-            clearRecentNodePeerId(appState);
-            setStatus(`历史节点重连失败：${toErrorMessage(error)}。已清除缓存 peerId，不再自动重连。`);
-        }
-    }
-
-    async function tryReconnectAllPersistedConversations() {
-        const conversations = appState.conversations || {};
-        const allIds = Object.keys(conversations);
-        if (allIds.length === 0) { return; }
-        const peerMap = {};
-        for (let i = 0; i < allIds.length; i += 1) {
-            const id = allIds[i];
-            const conversation = conversations[id];
-            if (!conversation || !conversation.peerId) { continue; }
-            const peerId = String(conversation.peerId).trim();
-            if (!peerId) { continue; }
-            if (!peerMap[peerId]) { peerMap[peerId] = []; }
-            peerMap[peerId].push(id);
-        }
-        const peerIds = Object.keys(peerMap);
-        if (peerIds.length === 0) { return; }
-        appState.autoReconnectPeers = peerMap;
-        try { await ensurePeerReady(); }
-        catch (_error) { appState.autoReconnectPeers = {}; return; }
-        for (let i = 0; i < peerIds.length; i += 1) {
-            const peerId = peerIds[i];
-            try { peerManager.connect(peerId); }
-            catch (error) { handleAutoReconnectPeerFailure(peerId, error); }
-        }
-    }
-
-    function handleAutoReconnectPeerFailure(peerId, reason) {
-        const id = String(peerId || "").trim();
-        if (!id || !appState.autoReconnectPeers || !appState.autoReconnectPeers[id]) { return; }
-        const relatedConversations = appState.autoReconnectPeers[id] || [];
-        delete appState.autoReconnectPeers[id];
-        let changed = false;
-        for (let i = 0; i < relatedConversations.length; i += 1) {
-            const convId = relatedConversations[i];
-            const conversation = appState.conversations[convId];
-            if (conversation && conversation.peerId === id) {
-                conversation.peerId = "";
-                changed = true;
-            }
-        }
-        if (changed) {
-            persistChatState(appState);
-            if (relatedConversations.indexOf(appState.currentConversationId) >= 0) {
-                UiChat.updateSendControlsEnabledState(appState, elements);
-            }
-        }
-        if (reason) {
-            appendStatusLog(appState, `自动重连失败：${toErrorMessage(reason)}（peerId=${formatPeerIdHint(id)}）`, "auto-reconnect");
-        }
-    }
-
-    // ── Heartbeat ──
 
     function handleHeartbeatPing(info) {
-        UiChat.playHeartbeatFloatBurst(appState, elements);
         const peerId = info && info.peerId ? String(info.peerId).trim() : "";
         if (!peerId) { return; }
-        const currentId = String(appState.currentConversationId || "").trim();
-        const currentConversation = currentId ? appState.conversations[currentId] : null;
-        const currentPeerId = currentConversation && currentConversation.peerId ? String(currentConversation.peerId).trim() : "";
-        if (
-            currentPeerId && currentPeerId === peerId
-            && !appState.connected
-            && peerManager && typeof peerManager.hasAnyConnection === "function" && peerManager.hasAnyConnection()
-        ) {
-            setConnectionState(true);
+        const currentConv = appState.conversations[appState.currentConversationId];
+        const currentPeerId = currentConv && currentConv.peerId ? String(currentConv.peerId).trim() : "";
+        if (currentPeerId && currentPeerId === peerId) {
+            syncConnectionState();
+            UiChat.playHeartbeatFloatBurst(appState, elements);
         }
         UiChat.renderSessionList(appState, elements);
     }
-
-    // ── Error Handling ──
 
     function describePeerRuntimeError(error, fallbackMessage = "连接异常") {
         const message = toErrorMessage(error) || String(fallbackMessage || "连接异常");
@@ -1462,19 +1110,17 @@
 
     function appendPeerRuntimeErrorLog(details, source = "peer-error") {
         if (!details || !details.message) { return; }
-        const tags = [];
-        if (details.source) { tags.push(details.source); }
-        if (details.code) { tags.push(details.code); }
-        if (details.phase) { tags.push(details.phase); }
+        const tags = [details.source, details.code, details.phase].filter(Boolean);
         const tagText = tags.length > 0 ? ` [${tags.join("/")}]` : "";
-        const peerText = details.peerId ? ` peerId=${formatPeerIdHint(details.peerId)}` : "";
+        const peerText = details.peerId ? ` peerId=${ReconnectController.formatPeerIdHint(details.peerId)}` : "";
         appendStatusLog(appState, `${details.message}${tagText}${peerText}`, source);
     }
 
-    // ── Reset ──
+    // ── Reset & Logs ──
 
     async function resetToSetup() {
-        clearRefreshReconnectPending();
+        ReconnectController.clearRefreshReconnectPending(appState);
+        if (appState.keepAlive) { appState.keepAlive.stop(); }
         UiConnector.setScanVisualSuccess(appState, elements, false);
         UiConnector.closeQrModal(elements);
         UiChat.closeEmojiPanel(elements);
@@ -1501,7 +1147,7 @@
         appState.unreadCount = 0;
         elements.chatMessages.innerHTML = "";
         delete elements.chatMessages.dataset.inited;
-        setConnectionState(false);
+        syncConnectionState();
         UiVideo.resetVideoUI(appState, elements, "未开始");
         UiVideo.closeVideoModal(appState, elements, { keepCall: false, peerManager: peerManager });
         UiFileOffer.releaseObjectUrls(appState);
@@ -1514,8 +1160,6 @@
         setStatus("已退出会话，请重新扫码连接。");
     }
 
-    // ── Status & Logs ──
-
     function setStatus(text) {
         const message = String(text || "");
         elements.statusText.textContent = message;
@@ -1523,18 +1167,8 @@
         console.info(`[AirCopy][Status] ${message}`);
     }
 
-    function formatPeerIdHint(peerId) {
-        const value = String(peerId || "").trim();
-        if (!value) { return ""; }
-        const shortcutCode = getShortcutCodeFromPeerId(value);
-        if (shortcutCode) { return shortcutCode; }
-        if (value.length <= 14) { return value; }
-        return `${value.slice(0, 7)}...${value.slice(-5)}`;
-    }
-
     function getDisplayName() {
-        const name = elements.displayName.value.trim();
-        return name || "匿名用户";
+        return (elements.displayName.value || "").trim() || "匿名用户";
     }
 
     function formatLogTimestamp(ts) {
@@ -1544,14 +1178,15 @@
     }
 
     function buildLatestLogsText() {
-        const lines = [];
         const exportLimit = appState.statusLogMax;
-        lines.push("[AirCopy] 最新日志");
-        lines.push(`导出时间: ${formatLogTimestamp(Date.now())}`);
-        lines.push(`页面: ${window.location.href}`);
-        lines.push(`UA: ${navigator.userAgent || "unknown"}`);
-        lines.push(`日志导出上限: ${exportLimit}`);
-        lines.push("");
+        const lines = [
+            "[AirCopy] 最新日志",
+            `导出时间: ${formatLogTimestamp(Date.now())}`,
+            `页面: ${window.location.href}`,
+            `UA: ${navigator.userAgent || "unknown"}`,
+            `日志导出上限: ${exportLimit}`,
+            ""
+        ];
         const records = appState.statusLogs.slice(-exportLimit);
         if (records.length === 0) {
             lines.push("(暂无日志)");
@@ -1564,57 +1199,40 @@
         return lines.join("\n");
     }
 
-    function setCopyLatestLogsButtonFeedback(state = "idle") {
-        if (!elements.copyLatestLogs) { return; }
-        if (appState.copyLogsFeedbackTimer) {
-            window.clearTimeout(appState.copyLogsFeedbackTimer);
-            appState.copyLogsFeedbackTimer = null;
+    function setLogActionFeedback(buttonEl, timerKey, defaultLabel, successLabel, errorLabel, state = "idle") {
+        if (!buttonEl) { return; }
+        if (appState[timerKey]) {
+            window.clearTimeout(appState[timerKey]);
+            appState[timerKey] = null;
         }
-        elements.copyLatestLogs.classList.remove("state-success");
+        buttonEl.classList.remove("state-success");
         if (state === "success") {
-            elements.copyLatestLogs.textContent = "已复制";
-            elements.copyLatestLogs.classList.add("state-success");
-            appState.copyLogsFeedbackTimer = window.setTimeout(() => setCopyLatestLogsButtonFeedback("idle"), COPY_LOGS_FEEDBACK_MS);
+            buttonEl.textContent = successLabel;
+            buttonEl.classList.add("state-success");
+            appState[timerKey] = window.setTimeout(
+                () => setLogActionFeedback(buttonEl, timerKey, defaultLabel, successLabel, errorLabel, "idle"),
+                COPY_LOGS_FEEDBACK_MS
+            );
             return;
         }
         if (state === "error") {
-            elements.copyLatestLogs.textContent = "复制失败";
-            appState.copyLogsFeedbackTimer = window.setTimeout(() => setCopyLatestLogsButtonFeedback("idle"), COPY_LOGS_FEEDBACK_MS);
+            buttonEl.textContent = errorLabel;
+            appState[timerKey] = window.setTimeout(
+                () => setLogActionFeedback(buttonEl, timerKey, defaultLabel, successLabel, errorLabel, "idle"),
+                COPY_LOGS_FEEDBACK_MS
+            );
             return;
         }
-        elements.copyLatestLogs.textContent = "复制最新日志";
-    }
-
-    function setClearLatestLogsButtonFeedback(state = "idle") {
-        if (!elements.clearLatestLogs) { return; }
-        if (appState.clearLogsFeedbackTimer) {
-            window.clearTimeout(appState.clearLogsFeedbackTimer);
-            appState.clearLogsFeedbackTimer = null;
-        }
-        elements.clearLatestLogs.classList.remove("state-success");
-        if (state === "success") {
-            elements.clearLatestLogs.textContent = "已清空";
-            elements.clearLatestLogs.classList.add("state-success");
-            appState.clearLogsFeedbackTimer = window.setTimeout(() => setClearLatestLogsButtonFeedback("idle"), COPY_LOGS_FEEDBACK_MS);
-            return;
-        }
-        if (state === "error") {
-            elements.clearLatestLogs.textContent = "清空失败";
-            appState.clearLogsFeedbackTimer = window.setTimeout(() => setClearLatestLogsButtonFeedback("idle"), COPY_LOGS_FEEDBACK_MS);
-            return;
-        }
-        elements.clearLatestLogs.textContent = "清空日志/缓存日志";
+        buttonEl.textContent = defaultLabel;
     }
 
     async function copyLatestLogs() {
-        const logs = buildLatestLogsText();
         try {
-            await copyTextToClipboard(logs);
-            setCopyLatestLogsButtonFeedback("success");
-            const copiedCount = Math.min(appState.statusLogs.length, appState.statusLogMax);
-            setStatus(`已复制最新日志（${copiedCount} 条）。`);
+            await copyTextToClipboard(buildLatestLogsText());
+            setLogActionFeedback(elements.copyLatestLogs, "copyLogsFeedbackTimer", "复制最新日志", "已复制", "复制失败", "success");
+            setStatus(`已复制最新日志（${Math.min(appState.statusLogs.length, appState.statusLogMax)} 条）。`);
         } catch (error) {
-            setCopyLatestLogsButtonFeedback("error");
+            setLogActionFeedback(elements.copyLatestLogs, "copyLogsFeedbackTimer", "复制最新日志", "已复制", "复制失败", "error");
             setStatus(`复制日志失败：${toErrorMessage(error)}`);
         }
     }
@@ -1624,27 +1242,20 @@
             appState.statusLogs = [];
             try { localStorage.removeItem(STATUS_LOG_STORAGE_KEY); } catch (_error) {}
             if (elements.statusText) { elements.statusText.textContent = "日志已清空。"; }
-            setCopyLatestLogsButtonFeedback("idle");
-            setClearLatestLogsButtonFeedback("success");
+            setLogActionFeedback(elements.copyLatestLogs, "copyLogsFeedbackTimer", "复制最新日志", "已复制", "复制失败", "idle");
+            setLogActionFeedback(elements.clearLatestLogs, "clearLogsFeedbackTimer", "清空日志/缓存日志", "已清空", "清空失败", "success");
             console.info("[AirCopy][Status] 日志已清空。");
         } catch (error) {
-            setClearLatestLogsButtonFeedback("error");
+            setLogActionFeedback(elements.clearLatestLogs, "clearLogsFeedbackTimer", "清空日志/缓存日志", "已清空", "清空失败", "error");
             setStatus(`清空日志失败：${toErrorMessage(error)}`);
         }
     }
 
-    // ── Cleanup ──
-
     window.addEventListener("beforeunload", () => {
-        if (appState.copyLogsFeedbackTimer) {
-            window.clearTimeout(appState.copyLogsFeedbackTimer);
-            appState.copyLogsFeedbackTimer = null;
-        }
-        if (appState.clearLogsFeedbackTimer) {
-            window.clearTimeout(appState.clearLogsFeedbackTimer);
-            appState.clearLogsFeedbackTimer = null;
-        }
-        clearRefreshReconnectPending();
+        if (appState.copyLogsFeedbackTimer) { window.clearTimeout(appState.copyLogsFeedbackTimer); }
+        if (appState.clearLogsFeedbackTimer) { window.clearTimeout(appState.clearLogsFeedbackTimer); }
+        ReconnectController.clearRefreshReconnectPending(appState);
+        if (appState.keepAlive) { appState.keepAlive.stop(); }
         UiConnector.closeQrModal(elements);
         UiChat.closeEmojiPanel(elements);
         UiFileOffer.closeFileOfferModal(appState, elements);
