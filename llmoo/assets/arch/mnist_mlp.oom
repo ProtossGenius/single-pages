@@ -1,0 +1,53 @@
+@arch("mnist_mlp")
+
+fn arch(cfg: Config) -> Arch {
+    let in_dim  = cfg.int("in_dim", 784);
+    let hidden1 = cfg.int("hidden1", 128);
+    let hidden2 = cfg.int("hidden2", 64);
+    let out_dim = cfg.int("out_dim", 10);
+
+    weight w1("fc1.weight"): f32[in_dim, hidden1]  init(he_normal);
+    weight b1("fc1.bias"):   f32[hidden1]          init(zeros);
+    weight w2("fc2.weight"): f32[hidden1, hidden2] init(he_normal);
+    weight b2("fc2.bias"):   f32[hidden2]          init(zeros);
+    weight w3("fc3.weight"): f32[hidden2, out_dim] init(xavier_uniform);
+    weight b3("fc3.bias"):   f32[out_dim]          init(zeros);
+}
+
+fn forward(a: Arch, x: f32[B, a.in_dim]) -> f32[B, a.out_dim] {
+    let h1 = x >> linear(a.w1, a.b1) >> relu();
+    let h2 = h1 >> linear(a.w2, a.b2) >> relu();
+    return h2 >> linear(a.w3, a.b3);
+}
+
+fn train(a: Arch, cfg: Config) -> TrainSpec {
+    let data = dataset(
+        format="idx",
+        images="data/mnist/train-images-idx3-ubyte",
+        labels="data/mnist/train-labels-idx1-ubyte",
+        val_images="data/mnist/t10k-images-idx3-ubyte",
+        val_labels="data/mnist/t10k-labels-idx1-ubyte",
+        normalize=255.0,
+        num_classes=10
+    );
+    let opt = optimizer(
+        type="adamw",
+        lr=0.002,
+        weight_decay=0.0001
+    );
+    let ckpt = checkpoint(
+        path="mnist_mlp.gguf",
+        format="gguf",
+        save_best=true
+    );
+    return train_spec(
+        data=data,
+        optimizer=opt,
+        checkpoint=ckpt,
+        loss="cross_entropy",
+        epochs=8,
+        batch_size=64,
+        log_format="[Epoch {epoch}/{epochs} Step {step}/{steps}] loss={loss} acc={acc} val_loss={val_loss} val_acc={val_acc} lr={lr} ({ms}ms)",
+        metrics=["loss", "accuracy"]
+    );
+}
