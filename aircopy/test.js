@@ -1267,6 +1267,72 @@
             assert(found.length >= 1, "包含暗色方形区域时应检出至少一个候选框");
             assert(found[0].w >= 70 && found[0].h >= 70, "候选框尺寸应合理");
         });
+
+        runner.addTest("UiConnector.copyQrLink 点击二维码会复制链接并弹出提示", async () => {
+            const statuses = [];
+            let copiedValue = "";
+            const qrContainer = document.createElement("div");
+            const qrcodeLarge = document.createElement("div");
+            const appToast = document.createElement("div");
+            appToast.className = "app-toast hidden";
+            const elements = {
+                qrContainer,
+                qrcodeLarge,
+                appToast,
+                statusText: document.createElement("p")
+            };
+            const appState = {
+                currentQrText: "https://www.liedown.top/aircopy/?pairId=AirCopyAB2CD3",
+                toastTimer: null,
+                qrCopyFeedbackTimer: null,
+                setStatus(text) {
+                    statuses.push(String(text || ""));
+                }
+            };
+
+            const ok = await UiConnector.copyQrLink(appState, elements, async (text) => {
+                copiedValue = String(text || "");
+            });
+
+            assertEqual(ok, true, "复制链接应返回 true");
+            assertEqual(copiedValue, "https://www.liedown.top/aircopy/?pairId=AirCopyAB2CD3", "复制的链接内容不正确");
+            assert(!appToast.classList.contains("hidden"), "应展示复制成功提示 Toast");
+            assert(appToast.textContent.includes("链接已复制"), "Toast 文案应提示链接已复制");
+            assert(qrContainer.classList.contains("qr-copied"), "二维码容器应显示复制成功高亮");
+            assert(statuses.length >= 1 && statuses[statuses.length - 1].includes("链接已复制"), "状态栏应同步提示链接已复制");
+
+            if (appState.toastTimer) { window.clearTimeout(appState.toastTimer); }
+            if (appState.qrCopyFeedbackTimer) { window.clearTimeout(appState.qrCopyFeedbackTimer); }
+        });
+
+        runner.addTest("UiConnector.copyQrLink 在二维码未就绪时给出提示且不报错", async () => {
+            const statuses = [];
+            const appToast = document.createElement("div");
+            appToast.className = "app-toast hidden";
+            const elements = {
+                appToast,
+                statusText: document.createElement("p")
+            };
+            const appState = {
+                currentQrText: "",
+                localPeerId: "",
+                toastTimer: null,
+                setStatus(text) {
+                    statuses.push(String(text || ""));
+                }
+            };
+
+            const ok = await UiConnector.copyQrLink(appState, elements, async () => {
+                throw new Error("should not be called");
+            });
+
+            assertEqual(ok, false, "二维码未就绪时应返回 false");
+            assert(!appToast.classList.contains("hidden"), "二维码未就绪时应显示等待提示 Toast");
+            assert(appToast.textContent.includes("尚未生成"), "Toast 应提示二维码尚未生成");
+            assert(statuses.length >= 1 && statuses[0].includes("尚未生成"), "状态栏应提示二维码尚未生成");
+
+            if (appState.toastTimer) { window.clearTimeout(appState.toastTimer); }
+        });
     }
 
     function setupStandaloneIfNeeded() {

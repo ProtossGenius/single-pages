@@ -68,8 +68,8 @@
             
             <div class="content">
                 <div id="qr-container" class="toggle-content">
-                    <div id="qrcode"></div>
-                    <p class="hint">支持双击放大，可用微信、系统相机或任意扫码工具扫描。</p>
+                    <div id="qrcode" title="点击复制链接，双击放大"></div>
+                    <p class="hint">点击二维码可复制链接，双击可放大；可用微信、系统相机或任意扫码工具扫描。</p>
                 </div>
                 
                 <div id="scanner-container" class="toggle-content hidden">
@@ -201,8 +201,10 @@
 
     <div id="qr-modal" class="qr-modal hidden">
         <button id="qr-modal-close" class="qr-modal-close">关闭</button>
-        <div id="qrcode-large" class="qrcode-large"></div>
+        <div id="qrcode-large" class="qrcode-large" title="点击复制链接"></div>
     </div>
+
+    <div id="app-toast" class="app-toast hidden" role="status" aria-live="polite"></div>
 
     <div id="video-modal" class="video-modal hidden">
         <div class="video-card">

@@ -49,6 +49,8 @@
         headerMenuOpen: false,
         copyLogsFeedbackTimer: null,
         clearLogsFeedbackTimer: null,
+        toastTimer: null,
+        qrCopyFeedbackTimer: null,
         recordingVoice: false,
         voiceRecorder: null,
         voiceChunks: [],
@@ -102,6 +104,7 @@
         qrModal: document.getElementById("qr-modal"),
         qrModalClose: document.getElementById("qr-modal-close"),
         qrcodeLarge: document.getElementById("qrcode-large"),
+        appToast: document.getElementById("app-toast"),
         chatTitle: document.getElementById("chat-title"),
         chatStatus: document.getElementById("chat-status"),
         chatUnread: document.getElementById("chat-unread"),
@@ -659,7 +662,15 @@
         }
         elements.backToChat.addEventListener("click", () => UiChat.showChatScreen(elements));
         elements.enlargeQr.addEventListener("click", () => UiConnector.openQrModal(appState, elements));
+        elements.qrcode.addEventListener("click", (event) => {
+            if (event && event.detail > 1) { return; }
+            void UiConnector.copyQrLink(appState, elements);
+        });
         elements.qrcode.addEventListener("dblclick", () => UiConnector.openQrModal(appState, elements));
+        elements.qrcodeLarge.addEventListener("click", (event) => {
+            event.stopPropagation();
+            void UiConnector.copyQrLink(appState, elements);
+        });
         elements.qrModalClose.addEventListener("click", () => UiConnector.closeQrModal(elements));
         elements.qrModal.addEventListener("click", (event) => {
             if (event.target === elements.qrModal) { UiConnector.closeQrModal(elements); }
@@ -1254,6 +1265,8 @@
     window.addEventListener("beforeunload", () => {
         if (appState.copyLogsFeedbackTimer) { window.clearTimeout(appState.copyLogsFeedbackTimer); }
         if (appState.clearLogsFeedbackTimer) { window.clearTimeout(appState.clearLogsFeedbackTimer); }
+        if (appState.toastTimer) { window.clearTimeout(appState.toastTimer); }
+        if (appState.qrCopyFeedbackTimer) { window.clearTimeout(appState.qrCopyFeedbackTimer); }
         ReconnectController.clearRefreshReconnectPending(appState);
         if (appState.keepAlive) { appState.keepAlive.stop(); }
         UiConnector.closeQrModal(elements);

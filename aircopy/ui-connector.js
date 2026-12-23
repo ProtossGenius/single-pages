@@ -455,13 +455,105 @@ var UiConnector = (function () {
         return null;
     }
 
+    function showCopyToast(appState, elements, message, tone, durationMs) {
+        var toastEl = (elements && elements.appToast)
+            || (typeof document !== "undefined" ? document.getElementById("app-toast") : null);
+        if (!toastEl) {
+            return;
+        }
+        if (appState && appState.toastTimer) {
+            window.clearTimeout(appState.toastTimer);
+            appState.toastTimer = null;
+        }
+        toastEl.textContent = String(message || "");
+        toastEl.classList.remove("hidden", "toast-success", "toast-warn", "toast-error");
+        if (tone === "success") {
+            toastEl.classList.add("toast-success");
+        } else if (tone === "warn") {
+            toastEl.classList.add("toast-warn");
+        } else if (tone === "error") {
+            toastEl.classList.add("toast-error");
+        }
+        var timeout = Math.max(600, Number(durationMs) || 2000);
+        var timer = window.setTimeout(function () {
+            toastEl.classList.add("hidden");
+            if (appState) {
+                appState.toastTimer = null;
+            }
+        }, timeout);
+        if (appState) {
+            appState.toastTimer = timer;
+        }
+    }
+
+    function flashQrCopiedVisual(appState, elements) {
+        if (!elements) {
+            return;
+        }
+        if (appState && appState.qrCopyFeedbackTimer) {
+            window.clearTimeout(appState.qrCopyFeedbackTimer);
+            appState.qrCopyFeedbackTimer = null;
+        }
+        if (elements.qrContainer) {
+            elements.qrContainer.classList.add("qr-copied");
+        }
+        if (elements.qrcodeLarge) {
+            elements.qrcodeLarge.classList.add("qr-copied");
+        }
+        var timer = window.setTimeout(function () {
+            if (elements.qrContainer) {
+                elements.qrContainer.classList.remove("qr-copied");
+            }
+            if (elements.qrcodeLarge) {
+                elements.qrcodeLarge.classList.remove("qr-copied");
+            }
+            if (appState) {
+                appState.qrCopyFeedbackTimer = null;
+            }
+        }, 1200);
+        if (appState) {
+            appState.qrCopyFeedbackTimer = timer;
+        }
+    }
+
+    async function copyQrLink(appState, elements, copyFn) {
+        var link = String((appState && appState.currentQrText) || "").trim();
+        if (!link && appState && appState.localPeerId && typeof encodePeerSignal === "function") {
+            try {
+                link = encodePeerSignal(appState.localPeerId);
+            } catch (_error) {
+                link = "";
+            }
+        }
+        if (!link) {
+            showCopyToast(appState, elements, "二维码尚未生成，请稍候再试", "warn");
+            setStatus(appState, elements, "二维码尚未生成，暂时无法复制链接。");
+            return false;
+        }
+        var writer = typeof copyFn === "function" ? copyFn : copyTextToClipboard;
+        try {
+            await writer(link);
+            flashQrCopiedVisual(appState, elements);
+            showCopyToast(appState, elements, "链接已复制到剪贴板", "success");
+            setStatus(appState, elements, "链接已复制到剪贴板。");
+            return true;
+        } catch (error) {
+            var reason = toErrorMessage(error);
+            showCopyToast(appState, elements, "复制链接失败：" + reason, "error");
+            setStatus(appState, elements, "复制链接失败：" + reason);
+            return false;
+        }
+    }
+
     // Helper: setStatus calls back to appState
     function setStatus(appState, elements, text) {
         if (appState.setStatus) {
             appState.setStatus(text);
         } else {
             var message = String(text || "");
-            elements.statusText.textContent = message;
+            if (elements && elements.statusText) {
+                elements.statusText.textContent = message;
+            }
             appendStatusLog(appState, message, "status");
         }
     }
@@ -474,6 +566,8 @@ var UiConnector = (function () {
         openQrModal: openQrModal,
         closeQrModal: closeQrModal,
         renderQr: renderQr,
+        copyQrLink: copyQrLink,
+        showCopyToast: showCopyToast,
         updateShortcutCodeDisplay: updateShortcutCodeDisplay,
         connectByShortcutCode: connectByShortcutCode,
         setScanVisualSuccess: setScanVisualSuccess,
