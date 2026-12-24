@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>llmoo WebGPU Studio — Pure-Frontend .oom IDE, 11-Level ML Academy &amp; Multimodal GPU Trainer</title>
-  <link rel="stylesheet" href="./style.css?v=fc49fa2f" />
+  <link rel="stylesheet" href="./style.css?v=06b94055" />
 </head>
 <body>
   <div id="studio-shell" class="studio-shell" data-mobile-view="game">
@@ -73,6 +73,9 @@
             <span id="train-fn-badge" class="badge badge-train" title="检测脚本是否包含 fn train">fn train ✓</span>
             <button id="btn-arch-restore" class="ghost-btn arch-restore-btn hidden" title="将当前 arch/*.oom 恢复为内置原始版本">↺ 恢复原样</button>
             <button id="btn-format-oom" class="ghost-btn" title="使用 WASM oom-lsp 格式化代码">格式化</button>
+            <button id="btn-code-compile" class="btn btn-primary btn-code-compile" type="button" title="跳转到运行页面并编译加载当前 .oom 脚本">
+              <span>⚙ 编译加载</span>
+            </button>
           </div>
         </header>
 
@@ -684,11 +687,11 @@
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <!-- Strictly Relative Self-Contained Offline Bundles (Zero External CDNs, All *.min.js) -->
-  <script src="./vfs_text_preload.min.js?v=6ff86baf"></script>
+  <script src="./vfs_text_preload.min.js?v=fcf7ced2"></script>
   <script src="./levels/curriculum.min.js?v=c1999765"></script>
   <script src="./vendor/jszip.min.js?v=7f839b2d"></script>
   <script src="./vendor/temml.min.js?v=58f8f748"></script>
   <script src="./vendor/codemirror6.min.js?v=e9a48ef8"></script>
-  <script src="./app.min.js?v=f0842c22"></script>
+  <script src="./app.min.js?v=6feb0b85"></script>
 </body>
 </html>
