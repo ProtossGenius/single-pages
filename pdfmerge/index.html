@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDF Merge | 可视化 PDF 合并与页面编排 | 躺平至上</title>
+  <meta
+    name="description"
+    content="纯前端可视化 PDF 合并与页面编排工具，支持多 PDF 标签页管理、自定义来源颜色标识、拖拽插入重排与本地无损导出，不上传服务器。"
+  />
+  <meta
+    name="keywords"
+    content="PDF Merge,PDF 合并,可视化 PDF 合并,PDF 页面编排,PDF 拆分重组,本地 PDF 工具,pdf-lib,PDF.js"
+  />
+  <meta name="robots" content="index,follow,max-image-preview:large,max-snippet:-1,max-video-preview:-1" />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="PDF Merge | 可视化 PDF 合并与页面编排 | 躺平至上" />
+  <meta
+    property="og:description"
+    content="纯本地可视化 PDF 合并与页面编排：左右双栏对照预览、多文件标签页着色、拖拽插页重排与一键无损导出。"
+  />
+  <meta property="og:locale" content="zh_CN" />
+  <meta property="og:url" content="https://www.liedown.top/pdfmerge/" />
+  <meta name="theme-color" content="#0f172a" />
+  <link rel="canonical" href="https://www.liedown.top/pdfmerge/" />
+  <link rel="icon" type="image/svg+xml" href="../site-icon.svg" />
+  <link rel="stylesheet" href="./vendor/pickr-nano.min.css" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="back-link" href="../">
+        <img src="../site-icon.svg" alt="" class="brand-icon" />
+        <span>返回首页</span>
+      </a>
+      <h1 class="app-title">PDF Merge <span class="app-subtitle">可视化 PDF 合并与页面编排</span></h1>
+      <div class="topbar-meta">
+        <span class="privacy-badge">
+          <i data-lucide="shield-check"></i>
+          纯本地处理 · 不上传服务器
+        </span>
+      </div>
+    </header>
+
+    <main id="workspace-split" class="workspace-split">
+      <section id="left-pane" class="pane left-pane" aria-label="目标 PDF">
+        <div class="pane-header left-header">
+          <div class="pane-header-group left-header-title">
+            <h2 class="pane-title">目标 PDF</h2>
+            <span id="target-page-count" class="count-badge">0 页</span>
+          </div>
+          <div class="pane-header-actions left-header-actions">
+            <button id="btn-toggle-source-overlay" class="btn btn-secondary" type="button" data-active="true">
+              <i data-lucide="eye-off"></i>
+              <span class="btn-text">取消文件来源展示</span>
+            </button>
+            <button id="btn-clear-target" class="btn btn-ghost" type="button" disabled>
+              <i data-lucide="trash-2"></i>
+              <span>清空</span>
+            </button>
+            <button id="btn-export-pdf" class="btn btn-primary" type="button" disabled>
+              <i data-lucide="download"></i>
+              <span>导出 PDF</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="target-pdf-viewport" class="pdf-viewport target-viewport">
+          <div id="target-empty-state" class="empty-state">
+            <div class="empty-state-icon" aria-hidden="true">
+              <i data-lucide="layers"></i>
+            </div>
+            <p class="empty-state-title">目标 PDF 默认为空</p>
+            <p class="empty-state-desc">请先在右侧拖入 PDF 文件，再将右侧页面拖拽到此处进行编排</p>
+          </div>
+          <div id="target-page-list" class="page-list"></div>
+          <div id="insertion-indicator" class="insertion-indicator" hidden>
+            <span id="insertion-indicator-label" class="insertion-indicator-label"></span>
+          </div>
+        </div>
+      </section>
+
+      <section id="right-pane" class="pane right-pane" aria-label="源 PDF 文件">
+        <div class="pane-header right-header">
+          <div id="source-tabs" class="source-tabs" role="tablist" aria-label="已导入的 PDF 标签页"></div>
+          <button id="btn-add-pdf" class="btn btn-secondary btn-add-pdf" type="button">
+            <i data-lucide="file-plus-2"></i>
+            <span>+ 添加 PDF</span>
+          </button>
+          <input id="pdf-file-input" type="file" accept="application/pdf,.pdf" multiple hidden />
+        </div>
+
+        <div id="source-pdf-viewport" class="pdf-viewport source-viewport">
+          <div id="source-empty-dropzone" class="empty-state dropzone-empty" role="button" tabindex="0">
+            <div class="empty-state-icon dropzone-icon" aria-hidden="true">
+              <i data-lucide="file-up"></i>
+            </div>
+            <p class="empty-state-title">将 PDF 文件拖入此处（支持拖入多个 PDF）</p>
+            <p class="empty-state-desc">或点击此处选择本地 PDF 文件 · 标签页支持右键设置颜色</p>
+          </div>
+          <div id="source-page-list" class="page-list"></div>
+        </div>
+
+        <div id="file-drop-overlay" class="file-drop-overlay" hidden>
+          <div class="file-drop-overlay-card">
+            <i data-lucide="upload-cloud"></i>
+            <p>松开鼠标以导入 PDF 文件</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="drag-cursor-indicator" class="drag-cursor-indicator" hidden aria-hidden="true">
+    <span class="drag-cursor-emoji">📃</span>
+    <span id="drag-cursor-label" class="drag-cursor-label"></span>
+  </div>
+
+  <div id="tab-color-popover" class="floating-popover tab-color-popover" hidden role="dialog" aria-label="设置标签颜色">
+    <div class="popover-header">
+      <span id="color-popover-title" class="popover-title">设置标签颜色</span>
+      <button id="btn-close-color-popover" class="popover-close" type="button" aria-label="关闭">×</button>
+    </div>
+    <div id="color-preset-grid" class="color-preset-grid"></div>
+    <div class="color-custom-row">
+      <span>自定义颜色：</span>
+      <div id="pickr-mount"></div>
+    </div>
+  </div>
+
+  <div id="outside-drop-popover" class="floating-popover outside-drop-popover" hidden role="dialog" aria-label="页面操作选择">
+    <p class="outside-drop-text">在 PDF 区域外松开鼠标，要删除该页面还是放回原处？</p>
+    <div class="outside-drop-actions">
+      <button id="btn-outside-delete" class="btn btn-danger" type="button">删除该页面</button>
+      <button id="btn-outside-restore" class="btn btn-secondary" type="button">放回原处</button>
+    </div>
+  </div>
+
+  <script src="./vendor/pdf.min.js"></script>
+  <script src="./vendor/pdf-lib.min.js"></script>
+  <script src="./vendor/interact.min.js"></script>
+  <script src="./vendor/sweetalert2.all.min.js"></script>
+  <script src="./vendor/floating-ui.core.umd.min.js"></script>
+  <script src="./vendor/floating-ui.dom.umd.min.js"></script>
+  <script src="./vendor/pickr.min.js"></script>
+  <script src="./vendor/split.min.js"></script>
+  <script src="./vendor/lucide.min.js"></script>
+  <script src="./pdf-core.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
